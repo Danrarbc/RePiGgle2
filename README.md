@@ -33,13 +33,14 @@ Supported formats on both platforms:
    - **Native in-app picker**: Tap **Select Game Folder** or **Select .ISO / .XEX File** on first launch (saved via security-scoped bookmark; iOS App Sandbox requires choosing the containing folder or a single `.iso`/STFS file rather than an isolated `Default.xex`).
    - **Files app**: Copy your extracted files, `.iso`, or XBLA container into `Files -> On My iPhone -> Peggle 2 -> game`.
    - Open the in-game **Menu** overlay and tap **Change Game Source** anytime to switch copies.
-ROADMAP (In Order):
-Native Renderer
-All Platforms
-Simplified and Stylized Menus
-Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])
-Mods (Mainly Texture Based, and Possibly Character Based Editing)
-Custom Levels (with an external level creator)
-Browser Support???
-Android Tv Support???
+### ROADMAP (In Order):
+1. Native Renderer
+2. All Platforms
+3. Simplified and Stylized Menus
+4. Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])
+5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
+6. Custom Levels (with an external level creator)
+7. Browser Support???
+8. Android Tv Support???
+### ALSO
 Make sure to report all bugs that you find in issues. i have tested the game on my iPhone 16 Pro, my Powerspec g910, my asus rog strix g 16, my friends legion go original, and a school provided windows laptop with minimal specs. all perform well as of now, and small graphical glitches appear on the iOS version. also make sure to give recommendations. im also making a blitz the league II recomp, and am willing to do more recomps, just not more then two actively maintained at once. so once i flesh out both peggle 2 and blitzII, i will work on another game, which might be the ps3 game PAIN.
