@@ -134,7 +134,12 @@ jobs:
             thirdparty/sdl3 `
             thirdparty/o1heap `
             thirdparty/tracy `
-            thirdparty/inja
+            thirdparty/inja `
+            thirdparty/vulkan-headers `
+            thirdparty/vulkan-memory-allocator `
+            thirdparty/spirv-headers `
+            thirdparty/spirv-tools `
+            thirdparty/glslang
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C $sdkDir apply --check $patchFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -111,18 +111,25 @@ enum FpsLimiterOption {
 enum ResScaleOption {
   kRes180p = 0,    // 0.25x (180p)
   kRes360p = 1,    // 0.5x (360p)
-  kRes720p = 2,    // 1.0x (720p)
-  kRes1080p = 3,   // 1.5x (1080p)
-  kRes1440p = 4,   // 2.0x (1440p)
-  kRes4K = 5,      // 3.0x (4K)
-  kResCount = 6,
+  kRes540p = 2,    // 0.75x (540p)
+  kRes720p = 3,    // 1.0x (720p)
+  kRes1080p = 4,   // 1.5x (1080p)
+  kRes1440p = 5,   // 2.0x (1440p)
+  kRes4K = 6,      // 3.0x (4K)
+  kResCount = 7,
 };
 
 enum TexUpscaleOption {
-  kTexOriginal = 0,    // Original 720p
-  kTexAniso = 1,       // 2x CPU Bicubic/xBRZ + Anisotropic
-  kTexOverride = 2,    // Dump/Override
+  kTexOriginal = 0,    // Bilinear (Original 720p)
+  kTexAniso = 1,       // Bicubic (CAS + Sharpen)
+#if REX_PLATFORM_IOS
+  kTexOverride = 2,    // Point (Nearest)
   kTexCount = 3,
+#else
+  kTexFsr = 2,         // AMD FSR 1.0 (EASU + RCAS)
+  kTexOverride = 3,    // Point (Nearest)
+  kTexCount = 4,
+#endif
 };
 
 enum TelemetryHudOption {
@@ -242,11 +249,38 @@ static int TargetFpsIndexFromHz(int32_t hz) {
 }
 
 enum EdramModeOption {
-  kEdramAuto = 0,  // Auto (RTV on iGPU)
-  kEdramRtv = 1,   // RTV
-  kEdramRov = 2,   // ROV
+  kEdramAuto = 0,  // Auto (RTV/FBO on iGPU)
+  kEdramRtv = 1,   // RTV / FBO
+  kEdramRov = 2,   // ROV / FSI
   kEdramCount = 3,
 };
+
+#if !REX_PLATFORM_IOS
+enum GraphicsApiOption {
+  kApiD3D12 = 0,
+  kApiVulkan = 1,
+  kApiCount = 2,
+};
+
+struct FsrSharpPreset {
+  float reduction;
+  const char* label;
+};
+
+static constexpr FsrSharpPreset kFsrSharpPresets[] = {
+  { 0.00f, "0.00 (Max Sharp)" },
+  { 0.20f, "0.20 (Default)" },
+  { 0.40f, "0.40" },
+  { 0.60f, "0.60" },
+  { 0.80f, "0.80" },
+  { 1.00f, "1.00 (Mild)" },
+  { 1.25f, "1.25" },
+  { 1.50f, "1.50" },
+  { 2.00f, "2.00 (Soft)" },
+};
+constexpr int kFsrSharpCount = int(sizeof(kFsrSharpPresets) / sizeof(kFsrSharpPresets[0]));
+constexpr int kDefaultFsrSharpIdx = 1; // 0.20 stops
+#endif
 
 enum TouchControlsOption {
   kTouchControlsShow = 0,
@@ -263,7 +297,7 @@ constexpr int kDefaultMouseAim = kAimTouchSlingshot;
 #else
 constexpr int kDefaultTargetFpsIdx = kFps60;
 constexpr int kDefaultVSync = kVSyncOff;
-constexpr int kDefaultTexFilter = kTexAniso;
+constexpr int kDefaultTexFilter = kTexFsr;
 constexpr int kDefaultInputStyle = kInputPcMouse;
 constexpr int kDefaultMouseAim = kAimGuestTurretLock;
 #endif
@@ -273,7 +307,7 @@ static std::atomic<int> g_target_fps_index{kDefaultTargetFpsIdx}; // Default: 60
 static std::atomic<int> g_opt_vsync{kDefaultVSync};     // Default: Off (Host Pacer) / On (VSync) on iOS
 static std::atomic<int> g_opt_limiter{kLimiterMatchTargetHz}; // Default: Match Target Hz
 static std::atomic<int> g_opt_res{kRes720p};        // Default: 1.0x (720p)
-static std::atomic<int> g_opt_tex{kDefaultTexFilter}; // Default: 2x Anisotropic (Original 720p on iOS)
+static std::atomic<int> g_opt_tex{kDefaultTexFilter}; // Default: FSR 1.0 (Original 720p on iOS)
 static std::atomic<int> g_opt_hud{kHudVisible};     // Default: Visible
 static std::atomic<int> g_opt_audio{kAudioSafe};    // Default: Safe
 static std::atomic<int> g_opt_input_style{kDefaultInputStyle};   // Default: PC Mouse / iOS Touch
@@ -286,12 +320,18 @@ static std::atomic<int> g_opt_touch_controls{kTouchControlsShow};  // Show corne
 #if REX_PLATFORM_IOS
 static std::atomic<int> g_opt_low_power_scale{1};  // Auto 0.75x in Low Power Mode / Serious thermal
 #else
-static std::atomic<int> g_opt_edram_mode{kEdramAuto};  // Auto (RTV on iGPU) / RTV / ROV
+static std::atomic<int> g_opt_edram_mode{kEdramAuto};  // Auto (RTV/FBO on iGPU) / RTV / ROV
+static std::atomic<int> g_opt_graphics_api{kApiD3D12}; // D3D12 / Vulkan (Restart Required)
+static std::atomic<int> g_opt_fsr_sharp{kDefaultFsrSharpIdx}; // 0.20 stops default
 #endif
 
 static std::atomic<bool> g_menu_open{false};
 static std::atomic<int> g_selected_menu_item{0};
+#if REX_PLATFORM_IOS
 constexpr int kMenuItemCount = 15;
+#else
+constexpr int kMenuItemCount = 17;
+#endif
 
 // Corner touch strip (A / B / Start) + HUD toggle exclusion rect state shared with XInput hook.
 static std::atomic<uint16_t> g_ios_corner_held_mask{0};
@@ -351,6 +391,8 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
   { "low_power_scale", &g_opt_low_power_scale, 1,                  2 },
 #else
   { "edram_mode",    &g_opt_edram_mode,     kEdramAuto,            kEdramCount },
+  { "graphics_api",  &g_opt_graphics_api,   kApiD3D12,             kApiCount },
+  { "fsr_sharp",     &g_opt_fsr_sharp,      kDefaultFsrSharpIdx,   kFsrSharpCount },
 #endif
 };
 
@@ -359,6 +401,9 @@ static std::filesystem::path g_active_config_path;
 static std::mutex g_settings_io_mutex;
 static bool g_ini_had_target_fps = false;
 static bool g_ini_had_edram_mode = false;
+static bool g_ini_had_graphics_api = false;
+static bool g_ini_had_tex = false;
+static bool g_ini_had_fsr_sharp = false;
 
 static void SaveUserSettings() {
   std::lock_guard<std::mutex> lock(g_settings_io_mutex);
@@ -416,10 +461,11 @@ static void LoadUserSettings(const std::filesystem::path& path) {
 #endif
           }
 #if !REX_PLATFORM_IOS
-          if (key == "edram_mode") {
-            g_ini_had_edram_mode = true;
-          }
+          if (key == "edram_mode") g_ini_had_edram_mode = true;
+          else if (key == "graphics_api") g_ini_had_graphics_api = true;
+          else if (key == "fsr_sharp") g_ini_had_fsr_sharp = true;
 #endif
+          if (key == "tex") g_ini_had_tex = true;
           e.value->store(val, std::memory_order_relaxed);
           break;
         }
@@ -485,26 +531,135 @@ static void UpdateTomlKeyLine(const std::filesystem::path& config_path,
 }
 
 #if !REX_PLATFORM_IOS
-static void ApplyEdramModeSetting(int mode, bool reinit_backend) {
-  const char* val = "";
-  if (mode == kEdramRtv) val = "rtv";
-  else if (mode == kEdramRov) val = "rov";
-  rex::cvar::SetFlagByName("render_target_path_d3d12", val);
-  if (reinit_backend) {
+static const char* GetActiveGraphicsApiName() {
+  if (auto* rt = rex::Runtime::instance()) {
+    if (auto* gs = rt->graphics_system()) {
+      const std::string gs_name = gs->name();
+      if (gs_name == "Vulkan") return "Vulkan";
+      if (gs_name == "D3D12") return "D3D12";
+    }
+  }
+  const std::string cfg = REXCVAR_QUERY(std::string, gpu_backend);
+  if (cfg == "vulkan") return "Vulkan";
+  return "D3D12";
+}
+
+static void ApplyGraphicsApiSetting(int api, bool persist_toml) {
+  const char* val = (api == kApiVulkan) ? "vulkan" : "d3d12";
+  if (persist_toml) {
+    std::filesystem::path cfg = g_active_config_path;
+    if (!cfg.empty()) {
+      std::lock_guard<std::mutex> lock(g_settings_io_mutex);
+      UpdateTomlKeyLine(cfg, {"gpu_backend"},
+                        std::string("gpu_backend = \"") + val + "\"", true);
+    }
+  } else {
+    rex::cvar::SetFlagByName("gpu_backend", val);
+  }
+}
+
+static void ApplyFsrSharpnessSetting(int sharp_idx, bool persist_toml) {
+  const int clamped = std::clamp(sharp_idx, 0, kFsrSharpCount - 1);
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.2f", kFsrSharpPresets[clamped].reduction);
+  rex::cvar::SetFlagByName("present_fsr_sharpness_reduction", buf);
+  rex::ui::Presenter::RefreshGuestOutputPaintConfig();
+  if (persist_toml) {
+    std::filesystem::path cfg = g_active_config_path;
+    if (!cfg.empty()) {
+      std::lock_guard<std::mutex> lock(g_settings_io_mutex);
+      UpdateTomlKeyLine(cfg, {"present_fsr_sharpness_reduction"},
+                        std::string("present_fsr_sharpness_reduction = ") + buf, false);
+    }
+  }
+}
+
+static void ApplyEdramModeSetting(int mode, bool persist_toml) {
+  const char* d3d12_val = "";
+  const char* vk_val = "";
+  if (mode == kEdramRtv) {
+    d3d12_val = "rtv";
+    vk_val = "fbo";
+  } else if (mode == kEdramRov) {
+    d3d12_val = "rov";
+    vk_val = "fsi";
+  }
+  if (persist_toml) {
     std::filesystem::path cfg = g_active_config_path;
     if (!cfg.empty()) {
       std::lock_guard<std::mutex> lock(g_settings_io_mutex);
       UpdateTomlKeyLine(cfg, {"render_target_path_d3d12"},
-                        std::string("render_target_path_d3d12 = \"") + val + "\"", false);
-    }
-    if (auto* rt = rex::Runtime::instance()) {
-      if (auto* gs = rt->graphics_system()) {
-        gs->ReinitializeBackendContext();
-      }
+                        std::string("render_target_path_d3d12 = \"") + d3d12_val + "\"", false);
+      UpdateTomlKeyLine(cfg, {"render_target_path_vulkan"},
+                        std::string("render_target_path_vulkan = \"") + vk_val + "\"", false);
     }
   }
+  // Setting the active backend's cvar triggers ReinitializeBackendContext() via ReXApp callback.
+  rex::cvar::SetFlagByName("render_target_path_d3d12", d3d12_val);
+  rex::cvar::SetFlagByName("render_target_path_vulkan", vk_val);
+}
+
+static int FsrSharpnessIndexFromReduction(double val) {
+  int best = kDefaultFsrSharpIdx;
+  double best_diff = 1e9;
+  for (int i = 0; i < kFsrSharpCount; ++i) {
+    double d = std::abs(double(kFsrSharpPresets[i].reduction) - val);
+    if (d < best_diff) {
+      best_diff = d;
+      best = i;
+    }
+  }
+  return best;
 }
 #endif
+
+static const char* GetTexFilterName(int idx) {
+  static const char* const kNames[kTexCount] = {
+    "Bilinear (720p)",
+    "Bicubic (CAS)",
+#if REX_PLATFORM_IOS
+    "Point (Nearest)",
+#else
+    "FSR 1.0",
+    "Point (Nearest)",
+#endif
+  };
+  return kNames[(idx >= 0 && idx < kTexCount) ? idx : 0];
+}
+
+static void ApplyTexFilterSetting(int effective_tex_idx, bool persist_toml) {
+  rex::cvar::SetFlagByName("texture_upscale_mode", std::to_string(effective_tex_idx));
+  const char* effect_str = "bilinear";
+  const char* cas_str = "0.0";
+  if (effective_tex_idx == kTexAniso) {
+    effect_str = "cas";
+    cas_str = "0.85";
+#if !REX_PLATFORM_IOS
+  } else if (effective_tex_idx == kTexFsr) {
+    effect_str = "fsr";
+    cas_str = "0.0";
+#endif
+  } else if (effective_tex_idx == kTexOverride) {
+    effect_str = "point";
+    cas_str = "1.0";
+  }
+  rex::cvar::SetFlagByName("present_effect", effect_str);
+  rex::cvar::SetFlagByName("present_cas_additional_sharpness", cas_str);
+#if !REX_PLATFORM_IOS
+  ApplyFsrSharpnessSetting(g_opt_fsr_sharp.load(std::memory_order_relaxed), false);
+  if (persist_toml) {
+    std::filesystem::path cfg = g_active_config_path;
+    if (!cfg.empty()) {
+      std::lock_guard<std::mutex> lock(g_settings_io_mutex);
+      UpdateTomlKeyLine(cfg, {"present_effect"},
+                        std::string("present_effect = \"") + effect_str + "\"", false);
+    }
+  }
+#else
+  (void)persist_toml;
+  rex::ui::Presenter::RefreshGuestOutputPaintConfig();
+#endif
+}
 
 static void ResetUserSettings() {
   for (const auto& e : kSettingEntries) {
@@ -512,6 +667,9 @@ static void ResetUserSettings() {
   }
 #if !REX_PLATFORM_IOS
   ApplyEdramModeSetting(kEdramAuto, true);
+  ApplyGraphicsApiSetting(kApiD3D12, true);
+  ApplyFsrSharpnessSetting(kDefaultFsrSharpIdx, true);
+  ApplyTexFilterSetting(kDefaultTexFilter, true);
 #endif
   SaveUserSettings();
 }
@@ -2605,8 +2763,14 @@ extern "C" REX_FUNC(sub_8261FE50) {
         int next = (cur + dir + e.count) % e.count;
         e.value->store(next, std::memory_order_relaxed);
 #if !REX_PLATFORM_IOS
-        if (sel == 14) {
+        if (sel == 4) {
+          ApplyTexFilterSetting(next, true);
+        } else if (sel == 14) {
           ApplyEdramModeSetting(next, true);
+        } else if (sel == 15) {
+          ApplyGraphicsApiSetting(next, true);
+        } else if (sel == 16) {
+          ApplyFsrSharpnessSetting(next, true);
         }
 #endif
         SaveUserSettings();
@@ -2655,12 +2819,12 @@ extern "C" REX_FUNC(sub_8261FE50) {
   }
 
   int res_idx = g_opt_res.load(std::memory_order_relaxed);
-  int cur_tex_idx = g_opt_tex.load(std::memory_order_relaxed);
   if (last_synced_res != res_idx) {
     float scale = 1.0f;
     switch (res_idx) {
       case kRes180p:  scale = 0.25f; break;
       case kRes360p:  scale = 0.50f; break;
+      case kRes540p:  scale = 0.75f; break;
       case kRes720p:  scale = 1.00f; break;
       case kRes1080p: scale = 1.50f; break;
       case kRes1440p: scale = 2.00f; break;
@@ -2686,18 +2850,7 @@ extern "C" REX_FUNC(sub_8261FE50) {
   const int effective_tex_idx = tex_idx;
 #endif
   if (last_synced_tex != effective_tex_idx) {
-    rex::cvar::SetFlagByName("texture_upscale_mode", std::to_string(effective_tex_idx));
-    if (effective_tex_idx == 0) {
-      rex::cvar::SetFlagByName("present_effect", "bilinear");
-      rex::cvar::SetFlagByName("present_cas_additional_sharpness", "0.0");
-    } else if (effective_tex_idx == 1) {
-      rex::cvar::SetFlagByName("present_effect", "cas");
-      rex::cvar::SetFlagByName("present_cas_additional_sharpness", "0.85");
-    } else {
-      rex::cvar::SetFlagByName("present_effect", "point");
-      rex::cvar::SetFlagByName("present_cas_additional_sharpness", "1.0");
-    }
-    rex::ui::Presenter::RefreshGuestOutputPaintConfig();
+    ApplyTexFilterSetting(effective_tex_idx, false);
     last_synced_tex = effective_tex_idx;
   }
 
@@ -3306,11 +3459,16 @@ static void WriteGuestHangLog(const rex::RexBootTelemetrySnapshot& boot_tel, uin
   const char* report_kind =
       is_manual_dump ? "Manual Diagnostic (F9)" : (is_gpu_stall ? "GPU Stall" : "Guest Hang");
   std::fprintf(f,
-               "Peggle 2 %s Report (Build=%s RT=%s EDRAM=%s)\n"
+               "Peggle 2 %s Report (Build=%s RT=%s API=%s EDRAM=%s)\n"
                "StallMs=%llu | TotalHooks=%llu | VdSwaps=%llu | GpuSwaps=%llu | IssueSwaps=%llu | GuestGpuTimeouts=%u | Screen=%u\n"
                "MainXThread: State=%s%s | Stage=%s | GuestPC=0x%08X | GuestLR=0x%08X | Ticks=%llu | VBlanks=%llu\n",
                report_kind,
                GetAppBuildSha(), rex::GetRuntimeBuildTag(),
+#if !REX_PLATFORM_IOS
+               GetActiveGraphicsApiName(),
+#else
+               "Metal",
+#endif
                rex::ui::Presenter::GetActiveEdramPathName(),
                static_cast<unsigned long long>(stall_ms),
                static_cast<unsigned long long>(total_hooks),
@@ -4039,10 +4197,11 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
                     ren_scale, rex_ios_get_thermal_state_name());
 #else
         const auto gfb = rex::ui::Presenter::GetGuestFrameBreakdown();
-        ImGui::Text(minimal ? "Perf: CPU=%.2f GPU=%.2f Draws=%u EDRAM=%s"
-                            : "Perf:     CPU=%.2f GPU=%.2f Draws=%u EDRAM=%s",
+        const char* api_name = GetActiveGraphicsApiName();
+        ImGui::Text(minimal ? "Perf: CPU=%.2f GPU=%.2f Draws=%u API=%s EDRAM=%s"
+                            : "Perf:     CPU=%.2f GPU=%.2f Draws=%u API=%s EDRAM=%s",
                     gfb.active_work_ms, gfb.gpu_hw_ms, gfb.draw_calls_per_frame,
-                    rex::ui::Presenter::GetActiveEdramPathName());
+                    api_name, rex::ui::Presenter::GetActiveEdramPathName());
 #endif
       };
 
@@ -4123,8 +4282,19 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         ImGui::Text("VSync:          %s", vsync_idx == kVSyncOff ? "Off (Host Pacer)" : "On (Swapchain)");
         ImGui::Text("FPS Limiter:    %s", is_uncapped ? "Uncapped Present" : "Match Target Hz");
         int tex_idx = g_opt_tex.load(std::memory_order_relaxed);
-        const char* tex_names[kTexCount] = { "Original 720p", "2x Bicubic + Sharpen", "Retro CRT / Ultra Sharpen" };
-        ImGui::Text("Texture Filter: %s", tex_names[tex_idx]);
+#if !REX_PLATFORM_IOS
+        const int sharp_idx = std::clamp(g_opt_fsr_sharp.load(std::memory_order_relaxed), 0, kFsrSharpCount - 1);
+        if (tex_idx == kTexFsr) {
+          ImGui::Text("Display:        API=%s | Scale=%.2fx | Filter=%s (Sharp=%.2f)",
+                      GetActiveGraphicsApiName(), ren_scale, GetTexFilterName(tex_idx),
+                      kFsrSharpPresets[sharp_idx].reduction);
+        } else {
+          ImGui::Text("Display:        API=%s | Scale=%.2fx | Filter=%s",
+                      GetActiveGraphicsApiName(), ren_scale, GetTexFilterName(tex_idx));
+        }
+#else
+        ImGui::Text("Texture Filter: %s", GetTexFilterName(tex_idx));
+#endif
         uint32_t active_v = rex::ui::Presenter::active_audio_voice_count();
         uint32_t sub_f = rex::ui::Presenter::submitted_audio_frame_count();
         ImGui::Text("Audio:          XMA=%u/320 Frames=%u", active_v, sub_f);
@@ -4218,7 +4388,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
   void DrawSettingsMenu(ImGuiIO& io) {
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(590, 465), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.92f);
 
     bool open = true;
@@ -4286,7 +4456,10 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 
       // 4. Resolution Scale
       int res_idx = g_opt_res.load(std::memory_order_relaxed);
-      const char* res_names[kResCount] = { "0.25x (180p)", "0.5x (360p)", "1.0x (720p)", "1.5x (1080p)", "2.0x (1440p)", "3.0x (4K)" };
+      const char* res_names[kResCount] = {
+        "0.25x (180p)", "0.5x (360p)", "0.75x (540p)", "1.0x (720p)",
+        "1.5x (1080p)", "2.0x (1440p)", "3.0x (4K)"
+      };
       draw_option(3, "Resolution Scale:", res_names[res_idx], [](int dir) {
         int cur = g_opt_res.load(std::memory_order_relaxed);
         g_opt_res.store((cur + dir + kResCount) % kResCount, std::memory_order_relaxed);
@@ -4294,10 +4467,13 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
 
       // 5. Texture Filtering / Upscale
       int tex_idx = g_opt_tex.load(std::memory_order_relaxed);
-      const char* tex_names[kTexCount] = { "Original 720p", "2x Bicubic + Sharpen", "Retro CRT / Ultra Sharpen" };
-      draw_option(4, "Texture Filtering:", tex_names[tex_idx], [](int dir) {
+      draw_option(4, "Upscaler / Filter:", GetTexFilterName(tex_idx), [](int dir) {
         int cur = g_opt_tex.load(std::memory_order_relaxed);
-        g_opt_tex.store((cur + dir + kTexCount) % kTexCount, std::memory_order_relaxed);
+        int next = (cur + dir + kTexCount) % kTexCount;
+        g_opt_tex.store(next, std::memory_order_relaxed);
+#if !REX_PLATFORM_IOS
+        ApplyTexFilterSetting(next, true);
+#endif
       });
 
       // 6. Telemetry HUD
@@ -4389,17 +4565,42 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         g_opt_low_power_scale.store(cur ? 0 : 1, std::memory_order_relaxed);
       });
 #else
-      // 15. EDRAM Path (Auto defaults to RTV on Integrated GPUs)
+      // 15. EDRAM Path (Auto defaults to RTV/FBO on Integrated GPUs)
       int edram_idx = g_opt_edram_mode.load(std::memory_order_relaxed);
       char edram_auto_label[48];
       snprintf(edram_auto_label, sizeof(edram_auto_label), "Auto (RTV on iGPU [%s])",
                rex::ui::Presenter::GetActiveEdramPathName());
-      const char* edram_names[kEdramCount] = { edram_auto_label, "RTV", "ROV" };
+      const char* edram_names[kEdramCount] = { edram_auto_label, "RTV / FBO", "ROV / FSI" };
       draw_option(14, "EDRAM Mode:", edram_names[edram_idx], [](int dir) {
         int cur = g_opt_edram_mode.load(std::memory_order_relaxed);
         int next = (cur + dir + kEdramCount) % kEdramCount;
         g_opt_edram_mode.store(next, std::memory_order_relaxed);
         ApplyEdramModeSetting(next, true);
+      });
+
+      // 16. Graphics API Backend (Restart Required when changed)
+      int api_idx = g_opt_graphics_api.load(std::memory_order_relaxed);
+      const char* active_api = GetActiveGraphicsApiName();
+      const bool active_is_vk = (std::strcmp(active_api, "Vulkan") == 0);
+      const bool matches_running = (api_idx == kApiVulkan) == active_is_vk;
+      char api_label[48];
+      snprintf(api_label, sizeof(api_label), "%s%s",
+               (api_idx == kApiVulkan) ? "Vulkan" : "D3D12",
+               matches_running ? " (Active)" : " (Restart Required)");
+      draw_option(15, "Graphics API:", api_label, [](int dir) {
+        int cur = g_opt_graphics_api.load(std::memory_order_relaxed);
+        int next = (cur + dir + kApiCount) % kApiCount;
+        g_opt_graphics_api.store(next, std::memory_order_relaxed);
+        ApplyGraphicsApiSetting(next, true);
+      });
+
+      // 17. AMD FSR 1.0 Sharpness (RCAS Attenuation Stops, live)
+      int sharp_idx = std::clamp(g_opt_fsr_sharp.load(std::memory_order_relaxed), 0, kFsrSharpCount - 1);
+      draw_option(16, "FSR Sharpness:", kFsrSharpPresets[sharp_idx].label, [](int dir) {
+        int cur = g_opt_fsr_sharp.load(std::memory_order_relaxed);
+        int next = (cur + dir + kFsrSharpCount) % kFsrSharpCount;
+        g_opt_fsr_sharp.store(next, std::memory_order_relaxed);
+        ApplyFsrSharpnessSetting(next, true);
       });
 #endif
 
@@ -4759,13 +4960,44 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
     }
   }
 #if !REX_PLATFORM_IOS
-  if (!g_ini_had_edram_mode && rex::cvar::HasNonDefaultValue("render_target_path_d3d12")) {
-    const std::string p = REXCVAR_QUERY(std::string, render_target_path_d3d12);
-    if (p == "rtv") g_opt_edram_mode.store(kEdramRtv, std::memory_order_relaxed);
-    else if (p == "rov") g_opt_edram_mode.store(kEdramRov, std::memory_order_relaxed);
-    else g_opt_edram_mode.store(kEdramAuto, std::memory_order_relaxed);
+  if (rex::cvar::GetFlagSource("gpu_backend") == rex::cvar::Source::kCommandLine) {
+    const std::string cli_backend = REXCVAR_QUERY(std::string, gpu_backend);
+    g_opt_graphics_api.store((cli_backend == "vulkan") ? kApiVulkan : kApiD3D12,
+                             std::memory_order_relaxed);
+  } else if (g_ini_had_graphics_api) {
+    ApplyGraphicsApiSetting(g_opt_graphics_api.load(std::memory_order_relaxed), false);
+  } else if (rex::cvar::HasNonDefaultValue("gpu_backend")) {
+    const std::string cfg_backend = REXCVAR_QUERY(std::string, gpu_backend);
+    g_opt_graphics_api.store((cfg_backend == "vulkan") ? kApiVulkan : kApiD3D12,
+                             std::memory_order_relaxed);
+  }
+  const bool cfg_is_vk = (REXCVAR_QUERY(std::string, gpu_backend) == "vulkan");
+  if (!g_ini_had_edram_mode) {
+    if (cfg_is_vk && rex::cvar::HasNonDefaultValue("render_target_path_vulkan")) {
+      const std::string p = REXCVAR_QUERY(std::string, render_target_path_vulkan);
+      if (p == "fbo") g_opt_edram_mode.store(kEdramRtv, std::memory_order_relaxed);
+      else if (p == "fsi") g_opt_edram_mode.store(kEdramRov, std::memory_order_relaxed);
+      else g_opt_edram_mode.store(kEdramAuto, std::memory_order_relaxed);
+    } else if (!cfg_is_vk && rex::cvar::HasNonDefaultValue("render_target_path_d3d12")) {
+      const std::string p = REXCVAR_QUERY(std::string, render_target_path_d3d12);
+      if (p == "rtv") g_opt_edram_mode.store(kEdramRtv, std::memory_order_relaxed);
+      else if (p == "rov") g_opt_edram_mode.store(kEdramRov, std::memory_order_relaxed);
+      else g_opt_edram_mode.store(kEdramAuto, std::memory_order_relaxed);
+    }
   }
   ApplyEdramModeSetting(g_opt_edram_mode.load(std::memory_order_relaxed), false);
+  if (!g_ini_had_tex && rex::cvar::HasNonDefaultValue("present_effect")) {
+    const std::string eff = REXCVAR_QUERY(std::string, present_effect);
+    if (eff == "bilinear") g_opt_tex.store(kTexOriginal, std::memory_order_relaxed);
+    else if (eff == "cas") g_opt_tex.store(kTexAniso, std::memory_order_relaxed);
+    else if (eff == "fsr") g_opt_tex.store(kTexFsr, std::memory_order_relaxed);
+    else if (eff == "point") g_opt_tex.store(kTexOverride, std::memory_order_relaxed);
+  }
+  if (!g_ini_had_fsr_sharp && rex::cvar::HasNonDefaultValue("present_fsr_sharpness_reduction")) {
+    const double sr = REXCVAR_QUERY(double, present_fsr_sharpness_reduction);
+    g_opt_fsr_sharp.store(FsrSharpnessIndexFromReduction(sr), std::memory_order_relaxed);
+  }
+  ApplyTexFilterSetting(g_opt_tex.load(std::memory_order_relaxed), false);
 #endif
   if (IsTestReplayMode()) {
     const uint64_t boot_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -4955,13 +5187,20 @@ static std::thread g_cadence_reporter([] {
     const bool has_pm = rex::ui::Presenter::GetActiveProfilingHudMetrics(pm);
     int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
     float speed = (guest_fps_val > 0) ? ((float)guest_fps_val / 60.0f) : 1.00f;
-    printf("[Framerate Mode: %s | RT=%s] CADENCE 1s: Rates: Hook=%u VdSwap=%u GpuSwap=%u VBlank=%u Present=%u Build=%s | "
+    printf("[Framerate Mode: %s | API=%s | Filter=%s | RT=%s] CADENCE 1s: Rates: Hook=%u VdSwap=%u GpuSwap=%u VBlank=%u Present=%u Build=%s | "
            "Gpu(Draws=%u Res=%u Early=%llu Tmo=%llu Lost=%d) | "
            "Rendered=%u Sim=%u (%.2fx speed) | "
            "HostFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u >33ms=%u) | "
            "GuestFT(p50=%.2f p95=%.2f p99=%.2f max=%.2f >20ms=%u) | "
            "Perf(cpu=%.2f pres=%.2f)\n",
-           kFpsPresets[fps_idx].name, rex::GetRuntimeBuildTag(),
+           kFpsPresets[fps_idx].name,
+#if !REX_PLATFORM_IOS
+           GetActiveGraphicsApiName(),
+#else
+           "Metal",
+#endif
+           GetTexFilterName(g_opt_tex.load(std::memory_order_relaxed)),
+           rex::GetRuntimeBuildTag(),
            hook_hz, vdswap_hz, gpuswap_hz, vblank_hz, host, GetAppBuildSha(),
            cp.gpu_draws_per_sec, cp.gpu_resolves_per_sec,
            static_cast<unsigned long long>(cp.issue_swap_early_returns),
