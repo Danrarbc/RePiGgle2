@@ -1,4 +1,5 @@
 # Peggle 2 Recompilation
+
 [![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2465-peggle-2/)
 
 Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12)** and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance
