@@ -41,5 +41,6 @@ logs/
 *.mp4
 *.png
 !peggle2/ios/Assets.xcassets/**/*.png
+!docs/icon_512.png
 /*.py
 input.txt

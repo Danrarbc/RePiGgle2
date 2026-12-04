@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -396,6 +397,30 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
 #endif
 };
 
+static std::filesystem::path GetExeDirectory();
+
+static std::filesystem::path GetRecompLauncherDataDir() {
+#if !REX_PLATFORM_IOS
+#ifdef _WIN32
+  if (const wchar_t* v = _wgetenv(L"RECOMPLAUNCHER_DATA"); v && v[0] != L'\0') {
+    return std::filesystem::path(v);
+  }
+#else
+  if (const char* v = std::getenv("RECOMPLAUNCHER_DATA"); v && v[0] != L'\0') {
+    return std::filesystem::path(v);
+  }
+#endif
+#endif
+  return {};
+}
+
+static std::filesystem::path GetWritableAppDirectory() {
+  if (auto rl_dir = GetRecompLauncherDataDir(); !rl_dir.empty()) {
+    return rl_dir;
+  }
+  return GetExeDirectory();
+}
+
 static std::filesystem::path g_settings_ini_path;
 static std::filesystem::path g_active_config_path;
 static std::mutex g_settings_io_mutex;
@@ -428,16 +453,30 @@ static void LoadUserSettings(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in.is_open()) return;
     std::string line;
+    auto trim_ascii = [](std::string_view sv) {
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+      while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+      return sv;
+    };
     while (std::getline(in, line)) {
-      if (line.empty() || line[0] == '#') continue;
-      auto eq = line.find('=');
-      if (eq == std::string::npos) continue;
-      std::string key = line.substr(0, eq);
+      std::string_view sv = trim_ascii(line);
+      if (sv.empty() || sv.front() == '#' || sv.front() == ';' || sv.front() == '[') continue;
+      auto eq = sv.find('=');
+      if (eq == std::string_view::npos) continue;
+      std::string key(trim_ascii(sv.substr(0, eq)));
+      std::string val_str(trim_ascii(sv.substr(eq + 1)));
+      if (key.empty() || val_str.empty()) continue;
       int val = 0;
-      try {
-        val = std::stoi(line.substr(eq + 1));
-      } catch (...) {
-        continue;
+      if (val_str == "true" || val_str == "True" || val_str == "TRUE") {
+        val = 1;
+      } else if (val_str == "false" || val_str == "False" || val_str == "FALSE") {
+        val = 0;
+      } else {
+        try {
+          val = std::stoi(val_str);
+        } catch (...) {
+          continue;
+        }
       }
       if (key == "mouse") {
         g_opt_input_style.store(val == 0 ? kInputControllerOnly : kInputPcMouse,
@@ -659,6 +698,34 @@ static void ApplyTexFilterSetting(int effective_tex_idx, bool persist_toml) {
   (void)persist_toml;
   rex::ui::Presenter::RefreshGuestOutputPaintConfig();
 #endif
+}
+
+static void StepSettingItem(int index, int dir) {
+  if (index == 0) {
+    int cur = g_target_fps_index.load(std::memory_order_relaxed);
+    g_target_fps_index.store(StepFpsPresetIndex(cur, dir), std::memory_order_relaxed);
+    SaveUserSettings();
+    return;
+  }
+  if (index < 0 || index >= kMenuItemCount) return;
+  const auto& e = kSettingEntries[index];
+  int cur = e.value->load(std::memory_order_relaxed);
+  int next = (cur + dir + e.count) % e.count;
+  e.value->store(next, std::memory_order_relaxed);
+  if (index == 4) {
+#if !REX_PLATFORM_IOS
+    ApplyTexFilterSetting(next, true);
+#endif
+#if !REX_PLATFORM_IOS
+  } else if (index == 14) {
+    ApplyEdramModeSetting(next, true);
+  } else if (index == 15) {
+    ApplyGraphicsApiSetting(next, true);
+  } else if (index == 16) {
+    ApplyFsrSharpnessSetting(next, true);
+#endif
+  }
+  SaveUserSettings();
 }
 
 static void ResetUserSettings() {
@@ -2753,28 +2820,7 @@ extern "C" REX_FUNC(sub_8261FE50) {
     if (left_edge || right_edge) {
       int dir = right_edge ? 1 : -1;
       int sel = g_selected_menu_item.load(std::memory_order_relaxed);
-      if (sel == 0) {
-        int cur = g_target_fps_index.load(std::memory_order_relaxed);
-        g_target_fps_index.store(StepFpsPresetIndex(cur, dir), std::memory_order_relaxed);
-        SaveUserSettings();
-      } else if (sel >= 0 && sel < kMenuItemCount) {
-        const auto& e = kSettingEntries[sel];
-        int cur = e.value->load(std::memory_order_relaxed);
-        int next = (cur + dir + e.count) % e.count;
-        e.value->store(next, std::memory_order_relaxed);
-#if !REX_PLATFORM_IOS
-        if (sel == 4) {
-          ApplyTexFilterSetting(next, true);
-        } else if (sel == 14) {
-          ApplyEdramModeSetting(next, true);
-        } else if (sel == 15) {
-          ApplyGraphicsApiSetting(next, true);
-        } else if (sel == 16) {
-          ApplyFsrSharpnessSetting(next, true);
-        }
-#endif
-        SaveUserSettings();
-      }
+      StepSettingItem(sel, dir);
     }
   }
 #endif
@@ -3442,7 +3488,7 @@ static void WriteGuestHangLog(const rex::RexBootTelemetrySnapshot& boot_tel, uin
   const int cp_frames = (has_cp && cp_tid != 0) ? CaptureWinThreadStackPcs(cp_tid, cp_pcs, 24) : 0;
 #endif
 
-  std::filesystem::path log_path = GetExeDirectory() / "peggle2_hang.log";
+  std::filesystem::path log_path = GetWritableAppDirectory() / "peggle2_hang.log";
   FILE* f = nullptr;
 #ifdef _WIN32
   _wfopen_s(&f, log_path.wstring().c_str(), L"w");
@@ -4386,41 +4432,85 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
   }
 
   void DrawSettingsMenu(ImGuiIO& io) {
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
+    const bool is_mobile =
+#if REX_PLATFORM_IOS
+        true;
+#else
+        (g_opt_input_style.load(std::memory_order_relaxed) == kInputMobileTouch);
+#endif
+    ViewportRect vp = Compute16x9Viewport(io.DisplaySize.x, io.DisplaySize.y);
+#if REX_PLATFORM_IOS
+    RexIosSafeInsets safe = rex_ios_get_safe_insets();
+#else
+    struct { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; } safe;
+#endif
+    const float ui_scale = is_mobile ? std::clamp(io.DisplaySize.y / 720.0f, 1.0f, 1.85f) : 1.0f;
+    if (is_mobile) {
+      const float max_w = (std::max)(360.0f, (std::min)(680.0f * ui_scale, vp.w * 0.92f));
+      const float max_h = (std::max)(260.0f, io.DisplaySize.y - safe.top - safe.bottom - 24.0f);
+      ImGui::SetNextWindowSizeConstraints(ImVec2(320.0f, 220.0f), ImVec2(max_w, max_h));
+    } else {
+      ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
+    }
+    ImGui::SetNextWindowPos(ImVec2(vp.x + vp.w * 0.5f, vp.y + vp.h * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.92f);
 
     bool open = true;
-    if (ImGui::Begin("ReXGlue Settings (F1)", &open,
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+    const ImGuiWindowFlags win_flags =
+        ImGuiWindowFlags_NoCollapse |
+        (is_mobile ? ImGuiWindowFlags_NoMove : ImGuiWindowFlags_AlwaysAutoResize);
+    if (is_mobile) {
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * ui_scale);
+    }
+    if (ImGui::Begin("ReXGlue Settings (F1)", &open, win_flags)) {
       ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "Performance & Simulation Cadence");
       ImGui::Separator();
       ImGui::Spacing();
 
-      auto draw_option = [](int index, const char* label, const char* value,
+      const float row_h = is_mobile ? (30.0f * ui_scale) : 0.0f;
+      const float label_col_w = 215.0f * ui_scale;
+      const float step_btn_w = is_mobile ? (40.0f * ui_scale) : 24.0f;
+      const float val_col_w = 190.0f * ui_scale;
+      auto draw_option = [&](int index, const char* label, const char* value,
                              std::function<void(int)> on_change) {
         bool is_selected = (g_selected_menu_item.load(std::memory_order_relaxed) == index);
         if (is_selected) {
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f)); // Bright yellow
         }
 
-        ImGui::Text("%s %-20s", is_selected ? ">>" : "  ", label);
-        ImGui::SameLine(230);
+        char row_id[64];
+        snprintf(row_id, sizeof(row_id), "%s %-20s##row%d", is_selected ? ">>" : "  ", label, index);
+        if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
+                              ImVec2(label_col_w, row_h))) {
+          g_selected_menu_item.store(index, std::memory_order_relaxed);
+          on_change(1);
+          SaveUserSettings();
+        }
+        ImGui::SameLine();
 
-        char btn_l[16], btn_r[16];
+        char btn_l[16], btn_v[64], btn_r[16];
         snprintf(btn_l, sizeof(btn_l), "<##opt%d", index);
+        snprintf(btn_v, sizeof(btn_v), "%s##val%d", value, index);
         snprintf(btn_r, sizeof(btn_r), ">##opt%d", index);
 
-        if (ImGui::Button(btn_l, ImVec2(24, 0))) {
+        if (ImGui::Button(btn_l, ImVec2(step_btn_w, row_h))) {
           g_selected_menu_item.store(index, std::memory_order_relaxed);
           on_change(-1);
           SaveUserSettings();
         }
         ImGui::SameLine();
-        ImGui::Text(" %-22s ", value);
+        if (is_mobile) {
+          if (ImGui::Selectable(btn_v, false, 0, ImVec2(val_col_w, row_h))) {
+            g_selected_menu_item.store(index, std::memory_order_relaxed);
+            on_change(1);
+            SaveUserSettings();
+          }
+        } else {
+          ImGui::Text(" %-22s ", value);
+        }
         ImGui::SameLine();
-        if (ImGui::Button(btn_r, ImVec2(24, 0))) {
+        if (ImGui::Button(btn_r, ImVec2(step_btn_w, row_h))) {
           g_selected_menu_item.store(index, std::memory_order_relaxed);
           on_change(1);
           SaveUserSettings();
@@ -4607,12 +4697,13 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       ImGui::Spacing();
       ImGui::Separator();
       ImGui::Spacing();
-      if (ImGui::Button("Reset Defaults")) {
+      const ImVec2 footer_btn_sz(0.0f, row_h);
+      if (ImGui::Button("Reset Defaults", footer_btn_sz)) {
         ResetUserSettings();
       }
 #if REX_PLATFORM_IOS
       ImGui::SameLine();
-      if (ImGui::Button("Change Game Source")) {
+      if (ImGui::Button("Change Game Source", footer_btn_sz)) {
         g_menu_open.store(false, std::memory_order_relaxed);
         rex_ios_present_game_picker(true, [](const std::string& chosen_path) {
           if (chosen_path.empty()) return;
@@ -4627,7 +4718,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       }
 #elif defined(_WIN32)
       ImGui::SameLine();
-      if (ImGui::Button("Change Game Source")) {
+      if (ImGui::Button("Change Game Source", footer_btn_sz)) {
         g_menu_open.store(false, std::memory_order_relaxed);
         g_locate_state.mid_session = true;
         g_locate_state.defaults.config_path =
@@ -4639,11 +4730,19 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       }
 #endif
       ImGui::SameLine();
+      if (ImGui::Button("Close (F1)", footer_btn_sz)) {
+        open = false;
+      }
+      ImGui::SameLine();
       ImGui::TextColored(ImVec4(0.65f, 0.90f, 0.65f, 1.0f), "(Auto-saved to peggle2_settings.ini)");
       ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
-                         "Nav: [Up/Down] Select  |  [Left/Right/Enter] Adjust  |  [F1/Esc] Close");
+                         is_mobile ? "Tap row or < / > to adjust  |  Tap Close to resume"
+                                   : "Nav: [Up/Down] Select  |  [Left/Right/Enter] Adjust  |  [F1/Esc] Close");
     }
     ImGui::End();
+    if (is_mobile) {
+      ImGui::PopFont();
+    }
 
     if (!open) {
       g_menu_open.store(false, std::memory_order_relaxed);
@@ -4665,77 +4764,117 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       return;
     }
 
-    // Compact mobile HUD / Settings toggle button in top-left corner.
-    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+#if REX_PLATFORM_IOS
+    RexIosSafeInsets safe = rex_ios_get_safe_insets();
+#else
+    struct { float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f; } safe;
+#endif
+    const float W = io.DisplaySize.x;
+    const float H = io.DisplaySize.y;
+    const float ui_scale = std::clamp(H / 720.0f, 0.90f, 1.85f);
+    const float edge_pad = 10.0f * ui_scale;
+    const float right_bar = (std::max)(0.0f, W - (vp.x + vp.w));
+    const float btn_w = std::clamp(88.0f * ui_scale, 76.0f, 148.0f);
+    const float win_pad_w = btn_w + 14.0f * ui_scale;
+    const bool wide_pillarbox = (right_bar >= win_pad_w + 8.0f);
+
+    float anchor_x = W - (std::max)(edge_pad, safe.right + 6.0f);
+    float pivot_x = 1.0f;
+    if (wide_pillarbox) {
+      const float clamped_safe_r =
+          (std::min)(safe.right, (std::max)(4.0f, right_bar - win_pad_w - 4.0f));
+      const float bar_l = vp.x + vp.w + 4.0f;
+      const float bar_r = W - clamped_safe_r;
+      anchor_x = 0.5f * (bar_l + bar_r);
+      pivot_x = 0.5f;
+    }
+    const float center_y = 0.5f * ((safe.top + edge_pad) + (H - safe.bottom - edge_pad));
+
     ImGuiWindowFlags btn_flags = ImGuiWindowFlags_NoDecoration |
                                  ImGuiWindowFlags_AlwaysAutoResize |
                                  ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_NoMove |
                                  ImGuiWindowFlags_NoNav;
-    ImGui::SetNextWindowBgAlpha(0.45f);
-    if (ImGui::Begin("##MobileHudToggle", nullptr, btn_flags)) {
-      if (ImGui::Button(g_menu_open.load(std::memory_order_relaxed) ? "Close Menu" : "Menu")) {
-        g_menu_open.store(!g_menu_open.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("HUD")) {
-        int cur = g_opt_hud.load(std::memory_order_relaxed);
-        g_opt_hud.store((cur + 1) % kHudCount, std::memory_order_relaxed);
-      }
-      ImVec2 p = ImGui::GetWindowPos();
-      ImVec2 s = ImGui::GetWindowSize();
-      UpdateMobileExcludeRect(g_ios_hud_toggle_rect, true, p.x, p.y, p.x + s.x, p.y + s.y,
-                              vp.x, vp.y, vp.w, vp.h);
-    }
-    ImGui::End();
-
-    // Compact semi-transparent bottom-right A / B / Start touch strip (toggled in Settings).
-    const bool show_strip =
-        !g_menu_open.load(std::memory_order_relaxed) &&
-        (g_opt_touch_controls.load(std::memory_order_relaxed) == kTouchControlsShow);
-    if (!show_strip) {
-      g_ios_corner_held_mask.store(0, std::memory_order_relaxed);
-      g_ios_corner_strip_rect.active.store(false, std::memory_order_relaxed);
-      return;
-    }
-
+    const bool menu_open = g_menu_open.load(std::memory_order_relaxed);
+    const bool show_game_btns =
+        !menu_open && (g_opt_touch_controls.load(std::memory_order_relaxed) == kTouchControlsShow);
     const bool in_gameplay = rex_monitor::IsInGameplay() &&
                              (rex_monitor::GetCurrentScreenId() == SCREEN_GAMEPLAY);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 14.0f, io.DisplaySize.y - 14.0f),
-                            ImGuiCond_Always, ImVec2(1.0f, 1.0f));
-    ImGui::SetNextWindowBgAlpha(0.28f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 6.0f));
+
+    ImGui::SetNextWindowPos(ImVec2(anchor_x, center_y), ImGuiCond_Always, ImVec2(pivot_x, 0.5f));
+    ImGui::SetNextWindowBgAlpha(wide_pillarbox ? 0.35f : 0.22f);
+    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * ui_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(7.0f * ui_scale, 7.0f * ui_scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * ui_scale, 7.0f * ui_scale));
+
     uint16_t held_mask = 0;
+    const float btn_alpha = wide_pillarbox ? 0.52f : 0.36f;
     if (ImGui::Begin("##MobileCornerStrip", nullptr, btn_flags)) {
-      auto corner_btn = [&](const char* lbl, uint16_t gp_mask, const ImVec4& col) {
+      const float util_h = 34.0f * ui_scale;
+      const float action_h = 46.0f * ui_scale;
+      auto style_btn = [&](const char* lbl, const ImVec4& col, float h) -> bool {
         ImGui::PushStyleColor(ImGuiCol_Button, col);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                              ImVec4(col.x, col.y, col.z, std::min(1.0f, col.w + 0.25f)));
-        if (ImGui::Button(lbl, ImVec2(0.0f, 40.0f))) {
-          g_ios_corner_latch_mask.fetch_or(gp_mask, std::memory_order_acq_rel);
-        }
-        if (ImGui::IsItemActive()) {
-          held_mask |= gp_mask;
-        }
+                              ImVec4(col.x, col.y, col.z, (std::min)(1.0f, col.w + 0.28f)));
+        bool clicked = ImGui::Button(lbl, ImVec2(btn_w, h));
         ImGui::PopStyleColor(3);
+        return clicked;
       };
-      corner_btn(in_gameplay ? " FIRE (A) " : "   A   ", 0x1000, ImVec4(0.16f, 0.65f, 0.30f, 0.48f));
-      ImGui::SameLine();
-      corner_btn("   B   ", 0x2000, ImVec4(0.72f, 0.22f, 0.22f, 0.45f));
-      ImGui::SameLine();
-      corner_btn(" Start ", 0x0010, ImVec4(0.22f, 0.36f, 0.68f, 0.45f));
+      if (style_btn(menu_open ? "Close F1" : "F1 Menu",
+                    ImVec4(0.24f, 0.36f, 0.58f, btn_alpha), util_h)) {
+        g_menu_open.store(!menu_open, std::memory_order_relaxed);
+      }
+      if (style_btn("HUD", ImVec4(0.26f, 0.28f, 0.34f, btn_alpha), util_h * 0.90f)) {
+        int cur = g_opt_hud.load(std::memory_order_relaxed);
+        g_opt_hud.store((cur + 1) % kHudCount, std::memory_order_relaxed);
+      }
+
+      if (menu_open) {
+        ImGui::Separator();
+        if (style_btn("Up", ImVec4(0.28f, 0.32f, 0.42f, btn_alpha), util_h * 0.90f)) {
+          int cur = g_selected_menu_item.load(std::memory_order_relaxed);
+          g_selected_menu_item.store((cur + kMenuItemCount - 1) % kMenuItemCount,
+                                     std::memory_order_relaxed);
+        }
+        if (style_btn("Down", ImVec4(0.28f, 0.32f, 0.42f, btn_alpha), util_h * 0.90f)) {
+          int cur = g_selected_menu_item.load(std::memory_order_relaxed);
+          g_selected_menu_item.store((cur + 1) % kMenuItemCount, std::memory_order_relaxed);
+        }
+        if (style_btn("- Value", ImVec4(0.22f, 0.48f, 0.48f, btn_alpha), util_h * 0.90f)) {
+          StepSettingItem(g_selected_menu_item.load(std::memory_order_relaxed), -1);
+        }
+        if (style_btn("+ Value", ImVec4(0.22f, 0.54f, 0.38f, btn_alpha), util_h * 0.90f)) {
+          StepSettingItem(g_selected_menu_item.load(std::memory_order_relaxed), 1);
+        }
+      } else if (show_game_btns) {
+        ImGui::Separator();
+        auto pad_btn = [&](const char* lbl, uint16_t gp_mask, const ImVec4& col) {
+          if (style_btn(lbl, col, action_h)) {
+            g_ios_corner_latch_mask.fetch_or(gp_mask, std::memory_order_acq_rel);
+          }
+          if (ImGui::IsItemActive()) {
+            held_mask |= gp_mask;
+          }
+        };
+        pad_btn(in_gameplay ? "FIRE (A)" : "A", 0x1000, ImVec4(0.16f, 0.65f, 0.30f, btn_alpha));
+        pad_btn("B", 0x2000, ImVec4(0.72f, 0.22f, 0.22f, btn_alpha));
+        pad_btn("Start", 0x0010, ImVec4(0.22f, 0.36f, 0.68f, btn_alpha));
+      }
+
       ImVec2 p = ImGui::GetWindowPos();
       ImVec2 s = ImGui::GetWindowSize();
+      g_ios_hud_toggle_rect.active.store(false, std::memory_order_relaxed);
       UpdateMobileExcludeRect(g_ios_corner_strip_rect, true, p.x, p.y, p.x + s.x, p.y + s.y,
                               vp.x, vp.y, vp.w, vp.h);
     }
     ImGui::End();
-    ImGui::PopStyleVar(3);
-    g_ios_corner_held_mask.store(held_mask, std::memory_order_relaxed);
+    ImGui::PopStyleVar(4);
+    ImGui::PopFont();
+    g_ios_corner_held_mask.store(show_game_btns ? held_mask : 0, std::memory_order_relaxed);
   }
 };
 
@@ -4877,6 +5016,15 @@ static std::filesystem::path ResolveConfigPath(const std::filesystem::path& requ
   }
 #endif
 
+#if !REX_PLATFORM_IOS
+  if (const std::filesystem::path rl_dir = GetRecompLauncherDataDir(); !rl_dir.empty()) {
+    std::filesystem::path rl_toml = rl_dir / "peggle2.toml";
+    if (std::filesystem::is_regular_file(rl_toml, ec)) {
+      return rl_toml;
+    }
+  }
+#endif
+
   auto cwd = std::filesystem::current_path();
   if (std::filesystem::is_regular_file(cwd / "peggle2.toml", ec)) {
     return cwd / "peggle2.toml";
@@ -4925,10 +5073,39 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
       paths.config_path = docs / "peggle2.toml";
     }
   }
+#else
+  const std::filesystem::path rl_dir = GetRecompLauncherDataDir();
+  if (!rl_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(rl_dir, ec);
+    paths.user_data_root = rl_dir;
+    paths.cache_root = rl_dir / "cache";
+    std::filesystem::create_directories(paths.cache_root, ec);
+    if (rex::cvar::GetFlagSource("log_file") != rex::cvar::Source::kCommandLine &&
+        REXCVAR_GET(log_file).empty()) {
+      rex::cvar::SetFlagByName("log_file", (rl_dir / "peggle2.log").string());
+    }
+    const std::filesystem::path rl_toml = rl_dir / "peggle2.toml";
+    if (!std::filesystem::is_regular_file(rl_toml, ec)) {
+      const std::filesystem::path bundled_toml = GetExeDirectory() / "peggle2.toml";
+      if (std::filesystem::is_regular_file(bundled_toml, ec)) {
+        std::filesystem::copy_file(bundled_toml, rl_toml,
+                                   std::filesystem::copy_options::skip_existing, ec);
+      }
+    }
+    if ((paths.config_path.empty() || paths.config_path.parent_path() == GetExeDirectory()) &&
+        std::filesystem::is_regular_file(rl_toml, ec)) {
+      paths.config_path = rl_toml;
+    }
+  }
 #endif
   paths.config_path = ResolveConfigPath(paths.config_path);
   if (paths.config_path.empty()) {
+#if !REX_PLATFORM_IOS
+    paths.config_path = (!rl_dir.empty() ? rl_dir : GetExeDirectory()) / "peggle2.toml";
+#else
     paths.config_path = GetExeDirectory() / "peggle2.toml";
+#endif
   }
   g_active_config_path = paths.config_path;
   if (std::filesystem::exists(paths.config_path)) {
@@ -4940,14 +5117,15 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   }
 #endif
   std::filesystem::path settings_dir = paths.config_path.empty()
-      ? GetExeDirectory()
+      ? GetWritableAppDirectory()
       : paths.config_path.parent_path();
 #if REX_PLATFORM_IOS
   if (auto docs_str = rex_ios_get_documents_dir(); !docs_str.empty()) {
     settings_dir = std::filesystem::path(docs_str);
   }
 #else
-  if (settings_dir.empty()) settings_dir = GetExeDirectory();
+  if (!rl_dir.empty()) settings_dir = rl_dir;
+  else if (settings_dir.empty()) settings_dir = GetExeDirectory();
 #endif
   LoadUserSettings(settings_dir / "peggle2_settings.ini");
   if (rex::cvar::HasNonDefaultValue("target_fps")) {
@@ -5049,7 +5227,7 @@ std::optional<rex::PathConfig> Peggle2App::OnFinalizePaths(const rex::PathConfig
     std::string docs = rex_ios_get_documents_dir();
     resolved.config_path = (!docs.empty() ? std::filesystem::path(docs) : GetExeDirectory()) / "peggle2.toml";
 #else
-    resolved.config_path = GetExeDirectory() / "peggle2.toml";
+    resolved.config_path = GetWritableAppDirectory() / "peggle2.toml";
 #endif
   }
   g_active_config_path = resolved.config_path;

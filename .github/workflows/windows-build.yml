@@ -3,6 +3,8 @@ name: Windows Build (x64)
 on:
   push:
     branches: [ main, master ]
+    tags:
+      - 'v*'
     paths:
       - 'peggle2/src/**'
       - 'peggle2/resources/**'
@@ -13,6 +15,7 @@ on:
       - 'peggle2/peggle2_functions.toml'
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
+      - 'recomplauncher.json'
       - '.github/workflows/windows-build.yml'
   pull_request:
     branches: [ main, master ]
@@ -26,8 +29,14 @@ on:
       - 'peggle2/peggle2_functions.toml'
       - 'peggle2/peggle2_manifest.toml'
       - 'peggle2/ios/rexglue-sdk.patch'
+      - 'recomplauncher.json'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional version tag (e.g. v0.1.0) to publish a versioned GitHub Release'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -266,8 +275,13 @@ jobs:
           }
 
           Copy-Item "peggle2\peggle2.toml" (Join-Path $stage "peggle2.toml")
+          Copy-Item "recomplauncher.json" (Join-Path $stage "recomplauncher.json")
 
-          # Assert zero retail files and zero hardcoded local paths in staged output.
+          # Assert valid recomplauncher.json, zero recompdata/, zero retail files, and zero local paths.
+          $null = (Get-Content (Join-Path $stage "recomplauncher.json") -Raw) | ConvertFrom-Json
+          if (Test-Path (Join-Path $stage "recompdata")) {
+            throw "recompdata directory must not be packaged in Peggle2-Windows-x64.zip"
+          }
           $bannedExts = @(".xex",".iso",".rsb",".pak",".bik",".xma",".stfs",".xbla")
           $tomlContent = Get-Content (Join-Path $stage "peggle2.toml") -Raw
           if ($tomlContent -match 'C:|D:|game_data_root|game_path') {
@@ -285,27 +299,53 @@ jobs:
           $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
             Write-Host "Packaged entries in Peggle2-Windows-x64.zip:"
+            $hasRecompManifest = $false
             foreach ($entry in $zip.Entries) {
               Write-Host ("  {0} ({1} bytes)" -f $entry.FullName, $entry.Length)
+              if ($entry.FullName -eq "recomplauncher.json") { $hasRecompManifest = $true }
+              if ($entry.FullName -match '^recompdata[\\/]') {
+                throw "Forbidden recompdata entry inside zip: $($entry.FullName)"
+              }
               $ext = [System.IO.Path]::GetExtension($entry.FullName).ToLowerInvariant()
               if ($bannedExts -contains $ext) {
                 throw "Forbidden retail asset found inside zip: $($entry.FullName)"
               }
             }
+            if (-not $hasRecompManifest) {
+              throw "recomplauncher.json missing from root of Peggle2-Windows-x64.zip"
+            }
           } finally {
             $zip.Dispose()
           }
 
-      - name: Publish ZIP to Rolling GitHub Release
+      - name: Publish ZIP to GitHub Releases
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
+          $zipFile = "${env:GITHUB_WORKSPACE}\Peggle2-Windows-x64.zip"
           gh release view latest-windows *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create latest-windows --title "Latest Windows Build" --notes "Rolling asset-free Peggle 2 Windows x64 build" --prerelease
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          gh release upload latest-windows "${env:GITHUB_WORKSPACE}\Peggle2-Windows-x64.zip" --clobber
+          gh release upload latest-windows $zipFile --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $verTag = if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -like "v*") {
+            "${{ github.ref_name }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:DISPATCH_TAG)) {
+            $env:DISPATCH_TAG.Trim()
+          } else { "" }
+          if ($verTag) {
+            gh release view $verTag *> $null
+            if ($LASTEXITCODE -ne 0) {
+              gh release create $verTag --title "Peggle 2 $verTag" --notes "Asset-free Peggle 2 release ($verTag)" --target "${{ github.sha }}"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            gh release upload $verTag $zipFile --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -224,7 +224,15 @@ struct RexIosPerfSnapshot {
   uint32_t buf_allocs_per_frame = 0;
 };
 
+struct RexIosSafeInsets {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+};
+
 RexIosPerfSnapshot rex_ios_get_perf_snapshot();
+RexIosSafeInsets rex_ios_get_safe_insets();
 const char* rex_ios_get_thermal_state_name();
 uint64_t rex_ios_get_guest_frame_seq();
 void rex_ios_wait_for_metal_idle();

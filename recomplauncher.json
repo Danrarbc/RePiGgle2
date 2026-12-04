@@ -1,0 +1,205 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Peggle 2",
+  "repo": "Goaisim/Peggle-2-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Peggle 2 (Xbox 360)",
+      "help": "Select your extracted Peggle 2 folder (with Default.xex), .iso image, or XBLA STFS package.",
+      "formats": [
+        { "type": "folder" },
+        { "type": "file" }
+      ],
+      "check": {
+        "ids": ["58411436"]
+      }
+    }
+  ],
+  "start": {
+    "program": ["peggle2.exe"],
+    "args": ["--game={input:game}"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/peggle2_settings.ini" }
+      ]
+    }
+  ],
+  "folders": {
+    "saves": [{ "path": "{data}" }],
+    "logs": [{ "path": "{data}" }]
+  },
+  "saves": [
+    "{data}/UserData",
+    "{data}/peggle2_settings.ini",
+    "{data}/peggle2.toml"
+  ],
+  "groups": [
+    { "id": "Graphics" },
+    { "id": "Controls" },
+    { "id": "HUD" }
+  ],
+  "settings": [
+    {
+      "id": "graphics_api",
+      "group": "Graphics",
+      "label": "Graphics API",
+      "help": "D3D12 (default) or Vulkan (recommended with FSR / low-power iGPUs).",
+      "choices": [
+        { "label": "D3D12", "set": { "graphics_api": "0" } },
+        { "label": "Vulkan", "set": { "graphics_api": "1" } }
+      ],
+      "defaults": { "graphics_api": "0" }
+    },
+    {
+      "id": "target_fps",
+      "group": "Graphics",
+      "label": "Target FPS",
+      "help": "Host display framerate target. Physics always runs at 1.00x (60 Hz) speed.",
+      "choices": [
+        { "label": "40 Hz (Battery / Handheld)", "set": { "target_fps": "6" } },
+        { "label": "60 Hz", "set": { "target_fps": "1" } },
+        { "label": "72 Hz", "set": { "target_fps": "2" } },
+        { "label": "120 Hz", "set": { "target_fps": "3" } },
+        { "label": "144 Hz", "set": { "target_fps": "4" } },
+        { "label": "Uncapped", "set": { "target_fps": "5" } }
+      ],
+      "defaults": { "target_fps": "1" }
+    },
+    {
+      "id": "vsync",
+      "group": "Graphics",
+      "label": "VSync",
+      "choices": [
+        { "label": "Off (Host Pacer)", "set": { "vsync": "0" } },
+        { "label": "On (Swapchain)", "set": { "vsync": "1" } }
+      ],
+      "defaults": { "vsync": "0" }
+    },
+    {
+      "id": "res",
+      "group": "Graphics",
+      "label": "Resolution Scale",
+      "choices": [
+        { "label": "0.25x (180p)", "set": { "res": "0" } },
+        { "label": "0.5x (360p)", "set": { "res": "1" } },
+        { "label": "0.75x (540p)", "set": { "res": "2" } },
+        { "label": "1.0x (720p)", "set": { "res": "3" } },
+        { "label": "1.5x (1080p)", "set": { "res": "4" } },
+        { "label": "2.0x (1440p)", "set": { "res": "5" } },
+        { "label": "3.0x (4K)", "set": { "res": "6" } }
+      ],
+      "defaults": { "res": "3" }
+    },
+    {
+      "id": "tex",
+      "group": "Graphics",
+      "label": "Upscaler / Filter",
+      "choices": [
+        { "label": "AMD FSR 1.0 (EASU + RCAS)", "set": { "tex": "2" } },
+        { "label": "Bicubic (CAS)", "set": { "tex": "1" } },
+        { "label": "Bilinear (720p)", "set": { "tex": "0" } },
+        { "label": "Point (Nearest)", "set": { "tex": "3" } }
+      ],
+      "defaults": { "tex": "2" }
+    },
+    {
+      "id": "fsr_sharp",
+      "group": "Graphics",
+      "label": "FSR Sharpness",
+      "when": { "tex": "2" },
+      "choices": [
+        { "label": "0.00 (Max Sharp)", "set": { "fsr_sharp": "0" } },
+        { "label": "0.20 (Default)", "set": { "fsr_sharp": "1" } },
+        { "label": "0.40", "set": { "fsr_sharp": "2" } },
+        { "label": "0.60", "set": { "fsr_sharp": "3" } },
+        { "label": "0.80", "set": { "fsr_sharp": "4" } },
+        { "label": "1.00 (Mild)", "set": { "fsr_sharp": "5" } },
+        { "label": "1.25", "set": { "fsr_sharp": "6" } },
+        { "label": "1.50", "set": { "fsr_sharp": "7" } },
+        { "label": "2.00 (Soft)", "set": { "fsr_sharp": "8" } }
+      ],
+      "defaults": { "fsr_sharp": "1" }
+    },
+    {
+      "id": "edram_mode",
+      "group": "Graphics",
+      "label": "EDRAM Mode",
+      "help": "Auto uses RTV/FBO on integrated GPUs for better performance.",
+      "choices": [
+        { "label": "Auto (RTV on iGPU)", "set": { "edram_mode": "0" } },
+        { "label": "RTV / FBO", "set": { "edram_mode": "1" } },
+        { "label": "ROV / FSI", "set": { "edram_mode": "2" } }
+      ],
+      "defaults": { "edram_mode": "0" }
+    },
+    {
+      "id": "input_style",
+      "group": "Controls",
+      "label": "Input Style",
+      "choices": [
+        { "label": "PC Mouse (Hover + Click)", "set": { "input_style": "0" } },
+        { "label": "Mobile Touch Sim (Drag Aim)", "set": { "input_style": "1" } },
+        { "label": "Controller Only", "set": { "input_style": "2" } }
+      ],
+      "defaults": { "input_style": "0" }
+    },
+    {
+      "id": "mouse_aim",
+      "group": "Controls",
+      "label": "Gameplay Aim Mode",
+      "choices": [
+        { "label": "Guest Turret Lock (1:1)", "set": { "mouse_aim": "0" } },
+        { "label": "Closed-Loop Stick Servo", "set": { "mouse_aim": "1" } },
+        { "label": "1:1 Mouse Delta", "set": { "mouse_aim": "2" } },
+        { "label": "Mobile Touch Slingshot", "set": { "mouse_aim": "3" } }
+      ],
+      "defaults": { "mouse_aim": "0" }
+    },
+    {
+      "id": "menu_mode",
+      "group": "Controls",
+      "label": "Menu Mouse Mode",
+      "choices": [
+        { "label": "Click-to-Target", "set": { "menu_mode": "0" } },
+        { "label": "Hover + Click (Direct)", "set": { "menu_mode": "1" } },
+        { "label": "Hover Auto-Step (90ms)", "set": { "menu_mode": "2" } },
+        { "label": "Wheel/Flick + Click Anywhere", "set": { "menu_mode": "3" } }
+      ],
+      "defaults": { "menu_mode": "0" }
+    },
+    {
+      "id": "hud",
+      "group": "HUD",
+      "label": "Telemetry HUD",
+      "choices": [
+        { "label": "Visible", "set": { "hud": "0" } },
+        { "label": "Minimal", "set": { "hud": "1" } },
+        { "label": "Hidden", "set": { "hud": "2" } }
+      ],
+      "defaults": { "hud": "0" }
+    }
+  ],
+  "actions": [
+    { "id": "open_saves", "label": "Saves and logs", "open": "saves" },
+    { "id": "clear_cache", "label": "Clear shader cache", "clear": "saves/cache" }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d12": "12",
+        "vulkan": "1.2"
+      }
+    }
+  },
+  "exit_codes": {
+    "0": "ok"
+  }
+}

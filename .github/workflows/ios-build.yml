@@ -3,6 +3,8 @@ name: iOS Build (.ipa)
 on:
   push:
     branches: [ main, master ]
+    tags:
+      - 'v*'
     paths:
       - 'peggle2/src/**'
       - 'peggle2/ios/**'
@@ -20,6 +22,11 @@ on:
       - 'peggle2/resources/**'
       - '.github/workflows/ios-build.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional version tag (e.g. v0.1.0) to publish a versioned GitHub Release'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -209,10 +216,25 @@ jobs:
             xcrun -sdk iphoneos metal -std=metal3.0 -c "${mf}" -o "${mf}.air"
           done
 
-      - name: Publish IPA to Rolling GitHub Release
+      - name: Publish IPA to GitHub Releases
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
         run: |
+          IPA_FILE="${GITHUB_WORKSPACE}/Peggle2-iOS.ipa"
           gh release view latest-ios >/dev/null 2>&1 || \
             gh release create latest-ios --title "Latest iOS Build" --notes "Rolling unsigned Peggle 2 iOS build" --prerelease
-          gh release upload latest-ios "${GITHUB_WORKSPACE}/Peggle2-iOS.ipa" --clobber
+          gh release upload latest-ios "${IPA_FILE}" --clobber
+
+          VER_TAG=""
+          if [ "${{ github.ref_type }}" = "tag" ] && [[ "${{ github.ref_name }}" == v* ]]; then
+            VER_TAG="${{ github.ref_name }}"
+          elif [ -n "${DISPATCH_TAG:-}" ]; then
+            VER_TAG="${DISPATCH_TAG}"
+          fi
+          if [ -n "${VER_TAG}" ]; then
+            gh release view "${VER_TAG}" >/dev/null 2>&1 || \
+              gh release create "${VER_TAG}" --title "Peggle 2 ${VER_TAG}" --notes "Asset-free Peggle 2 release (${VER_TAG})" --target "${{ github.sha }}"
+            gh release upload "${VER_TAG}" "${IPA_FILE}" --clobber
+          fi

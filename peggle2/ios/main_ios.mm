@@ -93,6 +93,19 @@ uint64_t SteadyNowNs() {
 }
 
 static std::atomic<uint32_t> g_ios_target_fps{60};
+static std::mutex g_safe_insets_mutex;
+static RexIosSafeInsets g_safe_insets{};
+
+static void UpdateSafeAreaInsetsFromView(UIView* view, CAMetalLayer* layer) {
+  if (!view) return;
+  const CGFloat scale = (layer && layer.contentsScale > 0) ? layer.contentsScale : 1.0;
+  const UIEdgeInsets e = view.safeAreaInsets;
+  std::lock_guard<std::mutex> lock(g_safe_insets_mutex);
+  g_safe_insets.left = float(std::max<CGFloat>(0.0, e.left * scale));
+  g_safe_insets.top = float(std::max<CGFloat>(0.0, e.top * scale));
+  g_safe_insets.right = float(std::max<CGFloat>(0.0, e.right * scale));
+  g_safe_insets.bottom = float(std::max<CGFloat>(0.0, e.bottom * scale));
+}
 
 void BumpUiRedrawWindow(uint64_t duration_ms = 250) {
   const uint64_t deadline = TouchNowMs() + duration_ms;
@@ -823,6 +836,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
 
 - (void)viewDidAppear:(BOOL)animated {
   [super viewDidAppear:animated];
+  UpdateSafeAreaInsetsFromView(_metalView, g_metal_layer);
   if (!_displayLink) {
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame:)];
     [self updateDisplayLinkFrameRate:g_ios_target_fps.load(std::memory_order_relaxed)];
@@ -859,6 +873,12 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
   }
 }
 
+- (void)viewSafeAreaInsetsDidChange {
+  [super viewSafeAreaInsetsDidChange];
+  UpdateSafeAreaInsetsFromView(_metalView, g_metal_layer);
+  BumpUiRedrawWindow(250);
+}
+
 - (void)viewDidLayoutSubviews {
   [super viewDidLayoutSubviews];
   if (g_metal_layer && _metalView) {
@@ -866,6 +886,7 @@ RexIosTouchSnapshot rex_ios_consume_touch_for_guest() {
     const uint32_t pw = uint32_t(std::max<CGFloat>(1.0, _metalView.bounds.size.width * scale));
     const uint32_t ph = uint32_t(std::max<CGFloat>(1.0, _metalView.bounds.size.height * scale));
     g_metal_layer.drawableSize = CGSizeMake(pw, ph);
+    UpdateSafeAreaInsetsFromView(_metalView, g_metal_layer);
     if (g_ios_window) g_ios_window->NotifyResizeFromView(pw, ph);
     BumpUiRedrawWindow(250);
   }
@@ -1737,6 +1758,11 @@ bool rex_ios_is_low_power_075x_active() {
 }
 
 @end
+
+RexIosSafeInsets rex_ios_get_safe_insets() {
+  std::lock_guard<std::mutex> lock(g_safe_insets_mutex);
+  return g_safe_insets;
+}
 
 const char* rex_ios_get_thermal_state_name() {
   switch ([NSProcessInfo processInfo].thermalState) {
