@@ -66,6 +66,7 @@
 #include <rex/runtime.h>
 
 #include "peggle2_app.h"
+#include "cheats.h"
 #include "rex_engine_monitor.h"
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
@@ -327,12 +328,16 @@ static std::atomic<int> g_opt_fsr_sharp{kDefaultFsrSharpIdx}; // 0.20 stops defa
 #endif
 
 static std::atomic<bool> g_menu_open{false};
+static std::atomic<bool> g_cheats_submenu_open{false};
 static std::atomic<int> g_selected_menu_item{0};
+static std::atomic<int> g_selected_cheat_item{0};
 #if REX_PLATFORM_IOS
 constexpr int kMenuItemCount = 15;
 #else
 constexpr int kMenuItemCount = 17;
 #endif
+constexpr int kMainMenuRowCount = kMenuItemCount + 1;  // +1 for "Cheats (Beta) >"
+constexpr int kCheatMenuItemCount = 6;  // 0..3 cheats, 4=Reset All, 5=Back
 
 // Corner touch strip (A / B / Start) + HUD toggle exclusion rect state shared with XInput hook.
 static std::atomic<uint16_t> g_ios_corner_held_mask{0};
@@ -700,7 +705,46 @@ static void ApplyTexFilterSetting(int effective_tex_idx, bool persist_toml) {
 #endif
 }
 
+static void StepCheatItem(int index, int dir) {
+  switch (index) {
+    case 0: {
+      bool cur = peggle2::cheats::g_cheat_infinite_balls.load(std::memory_order_relaxed);
+      peggle2::cheats::g_cheat_infinite_balls.store(!cur, std::memory_order_relaxed);
+      break;
+    }
+    case 1: {
+      bool cur = peggle2::cheats::g_cheat_all_powerups.load(std::memory_order_relaxed);
+      peggle2::cheats::g_cheat_all_powerups.store(!cur, std::memory_order_relaxed);
+      break;
+    }
+    case 2: {
+      int cur = peggle2::cheats::g_cheat_peg_color.load(std::memory_order_relaxed);
+      int next = (cur + dir + peggle2::cheats::kPegColorCount) % peggle2::cheats::kPegColorCount;
+      peggle2::cheats::g_cheat_peg_color.store(next, std::memory_order_relaxed);
+      break;
+    }
+    case 3:
+      if (dir > 0) peggle2::cheats::RequestBeatLevelInstantly();
+      break;
+    case 4:
+      if (dir > 0) peggle2::cheats::ResetAllCheats();
+      break;
+    case 5:
+      if (dir > 0) g_cheats_submenu_open.store(false, std::memory_order_relaxed);
+      break;
+    default:
+      break;
+  }
+}
+
 static void StepSettingItem(int index, int dir) {
+  if (index == kMenuItemCount) {
+    if (dir > 0) {
+      g_selected_cheat_item.store(0, std::memory_order_relaxed);
+      g_cheats_submenu_open.store(true, std::memory_order_relaxed);
+    }
+    return;
+  }
   if (index == 0) {
     int cur = g_target_fps_index.load(std::memory_order_relaxed);
     g_target_fps_index.store(StepFpsPresetIndex(cur, dir), std::memory_order_relaxed);
@@ -726,6 +770,36 @@ static void StepSettingItem(int index, int dir) {
 #endif
   }
   SaveUserSettings();
+}
+
+static void StepActiveMenuSelection(int delta) {
+  if (g_cheats_submenu_open.load(std::memory_order_relaxed)) {
+    int cur = g_selected_cheat_item.load(std::memory_order_relaxed);
+    g_selected_cheat_item.store(
+        (cur + delta + kCheatMenuItemCount) % kCheatMenuItemCount,
+        std::memory_order_relaxed);
+  } else {
+    int cur = g_selected_menu_item.load(std::memory_order_relaxed);
+    g_selected_menu_item.store(
+        (cur + delta + kMainMenuRowCount) % kMainMenuRowCount,
+        std::memory_order_relaxed);
+  }
+}
+
+static void StepActiveMenuItem(int dir) {
+  if (g_cheats_submenu_open.load(std::memory_order_relaxed)) {
+    StepCheatItem(g_selected_cheat_item.load(std::memory_order_relaxed), dir);
+  } else {
+    StepSettingItem(g_selected_menu_item.load(std::memory_order_relaxed), dir);
+  }
+}
+
+static void HandleMenuBack() {
+  if (g_cheats_submenu_open.load(std::memory_order_relaxed)) {
+    g_cheats_submenu_open.store(false, std::memory_order_relaxed);
+  } else {
+    g_menu_open.store(false, std::memory_order_relaxed);
+  }
 }
 
 static void ResetUserSettings() {
@@ -2760,7 +2834,11 @@ extern "C" REX_FUNC(sub_8261FE50) {
 
   if (poll_key_edge(VK_F1, prev_f1) && swap_game_active) {
     bool cur = g_menu_open.load(std::memory_order_relaxed);
-    g_menu_open.store(!cur, std::memory_order_relaxed);
+    bool next = !cur;
+    g_menu_open.store(next, std::memory_order_relaxed);
+    if (!next) {
+      g_cheats_submenu_open.store(false, std::memory_order_relaxed);
+    }
   }
 
   if (poll_key_edge(VK_F2, prev_f2) && swap_game_active) {
@@ -2800,27 +2878,17 @@ extern "C" REX_FUNC(sub_8261FE50) {
 
   if (g_menu_open.load(std::memory_order_relaxed) && swap_game_active) {
     if (esc_edge) {
-      g_menu_open.store(false, std::memory_order_relaxed);
+      HandleMenuBack();
     }
     if (up_edge) {
-      int cur = g_selected_menu_item.load(std::memory_order_relaxed);
-      g_selected_menu_item.store((cur + kMenuItemCount - 1) % kMenuItemCount, std::memory_order_relaxed);
+      StepActiveMenuSelection(-1);
     }
     if (down_edge) {
-      int cur = g_selected_menu_item.load(std::memory_order_relaxed);
-      g_selected_menu_item.store((cur + 1) % kMenuItemCount, std::memory_order_relaxed);
+      StepActiveMenuSelection(1);
     }
 
-    auto cycle_val = [](std::atomic<int>& opt, int delta, int max_val) {
-      int cur = opt.load(std::memory_order_relaxed);
-      int next = (cur + delta + max_val) % max_val;
-      opt.store(next, std::memory_order_relaxed);
-    };
-
     if (left_edge || right_edge) {
-      int dir = right_edge ? 1 : -1;
-      int sel = g_selected_menu_item.load(std::memory_order_relaxed);
-      StepSettingItem(sel, dir);
+      StepActiveMenuItem(right_edge ? 1 : -1);
     }
   }
 #endif
@@ -3823,6 +3891,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       const char* crash_sym = UpdateCrashDiagnostics(boot_tel);
       DrawTelemetryHud(io, boot_tel, crash_sym);
     }
+    DrawCheatsBadgeOverlay(io);
     DrawMobileHudToggle(io);
     if (g_menu_open.load(std::memory_order_relaxed)) {
       DrawSettingsMenu(io);
@@ -4431,6 +4500,34 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
     ImGui::PopStyleColor();
   }
 
+  void DrawCheatsBadgeOverlay(ImGuiIO& io) {
+    char msg_buf[128] = {};
+    const bool has_msg = peggle2::cheats::GetStatusMessage(msg_buf, sizeof(msg_buf));
+    const bool active = peggle2::cheats::AnyCheatActive();
+    if (!active && !has_msg) return;
+
+    ViewportRect vp = Compute16x9Viewport(io.DisplaySize.x, io.DisplaySize.y);
+    ImGui::SetNextWindowPos(
+        ImVec2(vp.x + vp.w - 14.0f, (std::max)(14.0f, vp.y + 14.0f)),
+        ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration |
+                             ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoFocusOnAppearing |
+                             ImGuiWindowFlags_NoNav |
+                             ImGuiWindowFlags_NoInputs;
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    if (ImGui::Begin("##CheatsHudBadge", nullptr, flags)) {
+      if (active) {
+        ImGui::TextColored(ImVec4(1.0f, 0.84f, 0.25f, 1.0f), "[CHEATS]");
+      }
+      if (has_msg) {
+        ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s", msg_buf);
+      }
+    }
+    ImGui::End();
+  }
+
   void DrawSettingsMenu(ImGuiIO& io) {
     const bool is_mobile =
 #if REX_PLATFORM_IOS
@@ -4463,17 +4560,148 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
     if (is_mobile) {
       ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * ui_scale);
     }
+    const bool in_cheats_sub = g_cheats_submenu_open.load(std::memory_order_relaxed);
     if (ImGui::Begin("ReXGlue Settings (F1)", &open, win_flags)) {
-      ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "Performance & Simulation Cadence");
-      ImGui::Separator();
-      ImGui::Spacing();
-
       const float row_h = is_mobile ? (30.0f * ui_scale) : 0.0f;
       const float label_col_w = 215.0f * ui_scale;
       const float step_btn_w = is_mobile ? (40.0f * ui_scale) : 24.0f;
       const float val_col_w = 190.0f * ui_scale;
-      auto draw_option = [&](int index, const char* label, const char* value,
-                             std::function<void(int)> on_change) {
+
+      if (in_cheats_sub) {
+        ImGui::TextColored(ImVec4(1.0f, 0.84f, 0.25f, 1.0f), "Cheats (Beta)");
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.70f, 0.78f, 0.85f, 1.0f),
+                           "- Reset OFF automatically on boot");
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        auto draw_cheat_option = [&](int index, const char* label, const char* value,
+                                     bool active_tint, std::function<void(int)> on_change) {
+          const bool is_selected =
+              (g_selected_cheat_item.load(std::memory_order_relaxed) == index);
+          if (is_selected) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f));
+          } else if (active_tint) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 1.0f, 0.55f, 1.0f));
+          }
+
+          char row_id[64];
+          snprintf(row_id, sizeof(row_id), "%s %-20s##cheat_row%d",
+                   is_selected ? ">>" : "  ", label, index);
+          if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
+                                ImVec2(label_col_w, row_h))) {
+            g_selected_cheat_item.store(index, std::memory_order_relaxed);
+            on_change(1);
+          }
+          ImGui::SameLine();
+
+          char btn_l[16], btn_v[64], btn_r[16];
+          snprintf(btn_l, sizeof(btn_l), "<##copt%d", index);
+          snprintf(btn_v, sizeof(btn_v), "%s##cval%d", value, index);
+          snprintf(btn_r, sizeof(btn_r), ">##copt%d", index);
+
+          if (ImGui::Button(btn_l, ImVec2(step_btn_w, row_h))) {
+            g_selected_cheat_item.store(index, std::memory_order_relaxed);
+            on_change(-1);
+          }
+          ImGui::SameLine();
+          if (is_mobile) {
+            if (ImGui::Selectable(btn_v, false, 0, ImVec2(val_col_w, row_h))) {
+              g_selected_cheat_item.store(index, std::memory_order_relaxed);
+              on_change(1);
+            }
+          } else {
+            ImGui::Text(" %-22s ", value);
+          }
+          ImGui::SameLine();
+          if (ImGui::Button(btn_r, ImVec2(step_btn_w, row_h))) {
+            g_selected_cheat_item.store(index, std::memory_order_relaxed);
+            on_change(1);
+          }
+
+          if (is_selected || active_tint) {
+            ImGui::PopStyleColor();
+          }
+        };
+
+        auto draw_cheat_action = [&](int index, const char* label, const char* btn_label,
+                                     const ImVec4& accent, std::function<void()> on_trigger) {
+          const bool is_selected =
+              (g_selected_cheat_item.load(std::memory_order_relaxed) == index);
+          if (is_selected) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f));
+          } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, accent);
+          }
+          char row_id[64];
+          snprintf(row_id, sizeof(row_id), "%s %-28s##cheat_act%d",
+                   is_selected ? ">>" : "  ", label, index);
+          if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
+                                ImVec2(label_col_w + step_btn_w + 16.0f, row_h))) {
+            g_selected_cheat_item.store(index, std::memory_order_relaxed);
+            on_trigger();
+          }
+          ImGui::PopStyleColor();
+          ImGui::SameLine();
+          char btn_id[48];
+          snprintf(btn_id, sizeof(btn_id), "%s##cbtn%d", btn_label, index);
+          if (ImGui::Button(btn_id, ImVec2(val_col_w, row_h))) {
+            g_selected_cheat_item.store(index, std::memory_order_relaxed);
+            on_trigger();
+          }
+        };
+
+        const bool inf_balls =
+            peggle2::cheats::g_cheat_infinite_balls.load(std::memory_order_relaxed);
+        draw_cheat_option(0, "Infinite Balls:", inf_balls ? "ON" : "OFF", inf_balls,
+                          [](int dir) { StepCheatItem(0, dir); });
+
+        const bool all_pu =
+            peggle2::cheats::g_cheat_all_powerups.load(std::memory_order_relaxed);
+        draw_cheat_option(1, "All Power-Up Balls:", all_pu ? "ON" : "OFF", all_pu,
+                          [](int dir) { StepCheatItem(1, dir); });
+
+        const int peg_mode =
+            peggle2::cheats::g_cheat_peg_color.load(std::memory_order_relaxed);
+        draw_cheat_option(2, "Peg Colors:", peggle2::cheats::PegColorModeName(peg_mode),
+                          peg_mode != peggle2::cheats::kPegColorOff,
+                          [](int dir) { StepCheatItem(2, dir); });
+
+        ImGui::Spacing();
+        draw_cheat_action(3, "Beat Level Instantly", "Trigger [Enter / A / Tap]",
+                          ImVec4(1.0f, 0.85f, 0.35f, 1.0f),
+                          []() { StepCheatItem(3, 1); });
+        draw_cheat_action(4, "Reset All Cheats", "Reset",
+                          ImVec4(0.95f, 0.55f, 0.55f, 1.0f),
+                          []() { StepCheatItem(4, 1); });
+        draw_cheat_action(5, "< Back to Settings", "Back [Esc / B]",
+                          ImVec4(0.70f, 0.85f, 1.0f, 1.0f),
+                          []() { StepCheatItem(5, 1); });
+
+        char msg_buf[128] = {};
+        if (peggle2::cheats::GetStatusMessage(msg_buf, sizeof(msg_buf))) {
+          ImGui::Spacing();
+          ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "%s", msg_buf);
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        if (ImGui::Button("Close (F1)", ImVec2(0.0f, row_h))) {
+          open = false;
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.65f, 0.90f, 0.65f, 1.0f), "(Session-only, never saved)");
+        ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
+                           is_mobile ? "Tap row or < / > to toggle/trigger  |  Tap Close to resume"
+                                     : "Nav: [Up/Down] Select  |  [Left/Right/Enter] Toggle/Trigger  |  [Esc] Back");
+      } else {
+        ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), "Performance & Simulation Cadence");
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        auto draw_option = [&](int index, const char* label, const char* value,
+                               std::function<void(int)> on_change) {
         bool is_selected = (g_selected_menu_item.load(std::memory_order_relaxed) == index);
         if (is_selected) {
           ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f)); // Bright yellow
@@ -4694,6 +4922,34 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       });
 #endif
 
+      // Submenu link: Cheats (Beta) >
+      {
+        const bool is_selected =
+            (g_selected_menu_item.load(std::memory_order_relaxed) == kMenuItemCount);
+        const bool cheats_on = peggle2::cheats::AnyCheatActive();
+        if (is_selected) {
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 0.25f, 1.0f));
+        } else {
+          ImGui::PushStyleColor(ImGuiCol_Text,
+                                cheats_on ? ImVec4(0.45f, 1.0f, 0.55f, 1.0f)
+                                          : ImVec4(1.0f, 0.84f, 0.25f, 1.0f));
+        }
+        char row_id[64];
+        snprintf(row_id, sizeof(row_id), "%s %-20s##row%d",
+                 is_selected ? ">>" : "  ", "Cheats (Beta) >", kMenuItemCount);
+        if (ImGui::Selectable(row_id, is_selected, ImGuiSelectableFlags_AllowOverlap,
+                              ImVec2(label_col_w, row_h))) {
+          g_selected_menu_item.store(kMenuItemCount, std::memory_order_relaxed);
+          StepSettingItem(kMenuItemCount, 1);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Open >##cheats_open", ImVec2(val_col_w + step_btn_w * 2.0f + 16.0f, row_h))) {
+          g_selected_menu_item.store(kMenuItemCount, std::memory_order_relaxed);
+          StepSettingItem(kMenuItemCount, 1);
+        }
+        ImGui::PopStyleColor();
+      }
+
       ImGui::Spacing();
       ImGui::Separator();
       ImGui::Spacing();
@@ -4738,6 +4994,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f),
                          is_mobile ? "Tap row or < / > to adjust  |  Tap Close to resume"
                                    : "Nav: [Up/Down] Select  |  [Left/Right/Enter] Adjust  |  [F1/Esc] Close");
+      }
     }
     ImGui::End();
     if (is_mobile) {
@@ -4745,6 +5002,7 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
     }
 
     if (!open) {
+      g_cheats_submenu_open.store(false, std::memory_order_relaxed);
       g_menu_open.store(false, std::memory_order_relaxed);
     }
   }
@@ -4826,7 +5084,11 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       };
       if (style_btn(menu_open ? "Close F1" : "F1 Menu",
                     ImVec4(0.24f, 0.36f, 0.58f, btn_alpha), util_h)) {
-        g_menu_open.store(!menu_open, std::memory_order_relaxed);
+        bool next = !menu_open;
+        g_menu_open.store(next, std::memory_order_relaxed);
+        if (!next) {
+          g_cheats_submenu_open.store(false, std::memory_order_relaxed);
+        }
       }
       if (style_btn("HUD", ImVec4(0.26f, 0.28f, 0.34f, btn_alpha), util_h * 0.90f)) {
         int cur = g_opt_hud.load(std::memory_order_relaxed);
@@ -4836,19 +5098,21 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
       if (menu_open) {
         ImGui::Separator();
         if (style_btn("Up", ImVec4(0.28f, 0.32f, 0.42f, btn_alpha), util_h * 0.90f)) {
-          int cur = g_selected_menu_item.load(std::memory_order_relaxed);
-          g_selected_menu_item.store((cur + kMenuItemCount - 1) % kMenuItemCount,
-                                     std::memory_order_relaxed);
+          StepActiveMenuSelection(-1);
         }
         if (style_btn("Down", ImVec4(0.28f, 0.32f, 0.42f, btn_alpha), util_h * 0.90f)) {
-          int cur = g_selected_menu_item.load(std::memory_order_relaxed);
-          g_selected_menu_item.store((cur + 1) % kMenuItemCount, std::memory_order_relaxed);
+          StepActiveMenuSelection(1);
         }
         if (style_btn("- Value", ImVec4(0.22f, 0.48f, 0.48f, btn_alpha), util_h * 0.90f)) {
-          StepSettingItem(g_selected_menu_item.load(std::memory_order_relaxed), -1);
+          StepActiveMenuItem(-1);
         }
         if (style_btn("+ Value", ImVec4(0.22f, 0.54f, 0.38f, btn_alpha), util_h * 0.90f)) {
-          StepSettingItem(g_selected_menu_item.load(std::memory_order_relaxed), 1);
+          StepActiveMenuItem(1);
+        }
+        if (g_cheats_submenu_open.load(std::memory_order_relaxed)) {
+          if (style_btn("Back", ImVec4(0.55f, 0.34f, 0.24f, btn_alpha), util_h * 0.90f)) {
+            HandleMenuBack();
+          }
         }
       } else if (show_game_btns) {
         ImGui::Separator();
@@ -5051,6 +5315,7 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   }
   if (IsEnvFlagEnabled("PEGGLE_TEST_COLLIDERS") || REXCVAR_GET(test_colliders) ||
       HasCmdFlag("--test_colliders")) {
+    peggle2::cheats::g_cheats_suppressed.store(true, std::memory_order_release);
     const bool tc_log = IsEnvFlagEnabled("PEGGLE_TEST_COLLIDERS");
     if (tc_log) {
       AppendTcFileLog("C:/Peggle2Recomp/tc_audit.log",
@@ -5177,6 +5442,9 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   }
   ApplyTexFilterSetting(g_opt_tex.load(std::memory_order_relaxed), false);
 #endif
+  if (HasCmdFlag("--test_cheats") || IsEnvFlagEnabled("PEGGLE_TEST_CHEATS")) {
+    peggle2::cheats::ArmAutomatedTestSuite();
+  }
   if (IsTestReplayMode()) {
     const uint64_t boot_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -5481,6 +5749,7 @@ extern "C" REX_FUNC(sub_8223BD10) {
   g_guest_gameplay_frame_tick.store(
       g_current_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
   __imp__sub_8223BD10(ctx, base);
+  peggle2::cheats::NotifyBoardTick(board_obj);
   if (!board_obj) return;
   uint32_t gun_ptr = REX_LOAD_U32(board_obj + 204);
   if (!gun_ptr) return;
@@ -5750,9 +6019,19 @@ extern "C" REX_FUNC(sub_8260D410) {
       }
     }
 
+    if (peggle2::cheats::IsAutomatedTestArmed() && ctx.r3.u32 == 0) {
+      peggle2::cheats::TickAutomatedTestSuite(uint64_t(now_ms));
+    }
+
     InputSample replay_sample{};
     if (TryStepInputReplay(replay_sample, uint64_t(now_ms))) {
       combined_buttons = replay_sample.buttons;
+      if (ctx.r3.u32 == 0) {
+        uint16_t test_btn = 0;
+        if (peggle2::cheats::ConsumeTestSuitePadOverride(&test_btn)) {
+          combined_buttons |= test_btn;
+        }
+      }
       combined_lt = replay_sample.lt;
       combined_rt = replay_sample.rt;
       combined_lx = replay_sample.lx;
@@ -6380,6 +6659,12 @@ extern "C" REX_FUNC(sub_8260D410) {
 
       g_mouse_direct_active.store(direct_cursor_ok, std::memory_order_relaxed);
       combined_buttons = existing_buttons | mouse_buttons;
+      if (ctx.r3.u32 == 0) {
+        uint16_t test_btn = 0;
+        if (peggle2::cheats::ConsumeTestSuitePadOverride(&test_btn)) {
+          combined_buttons |= test_btn;
+        }
+      }
       g_input_debug_game_active.store(is_game_active, std::memory_order_relaxed);
       g_input_debug_ctrl_active.store(s_controller_active, std::memory_order_relaxed);
       g_input_debug_buttons.store(combined_buttons, std::memory_order_relaxed);
@@ -6393,6 +6678,27 @@ extern "C" REX_FUNC(sub_8260D410) {
       }
       combined_rx = existing_rx;
       combined_ry = existing_ry;
+
+      if (menu_open && is_game_active) {
+        if (ctx.r3.u32 == 0) {
+          static uint16_t s_prev_menu_pad = 0;
+          const uint16_t cur_menu_pad = existing_buttons & 0x300F;
+          const uint16_t pad_edge = cur_menu_pad & static_cast<uint16_t>(~s_prev_menu_pad);
+          s_prev_menu_pad = cur_menu_pad;
+          if (pad_edge & 0x0001) StepActiveMenuSelection(-1);
+          if (pad_edge & 0x0002) StepActiveMenuSelection(1);
+          if (pad_edge & 0x0004) StepActiveMenuItem(-1);
+          if (pad_edge & (0x0008 | 0x1000)) StepActiveMenuItem(1);
+          if (pad_edge & 0x2000) HandleMenuBack();
+        }
+        combined_buttons = 0;
+        combined_lt = 0;
+        combined_rt = 0;
+        combined_lx = 0;
+        combined_ly = 0;
+        combined_rx = 0;
+        combined_ry = 0;
+      }
 
       if (existing_packet > s_virtual_packet) s_virtual_packet = existing_packet;
       if (g_rec_active.load(std::memory_order_relaxed)) {

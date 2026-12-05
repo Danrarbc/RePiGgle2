@@ -33,6 +33,7 @@ endif()
 # Sources
 set(PEGGLE2_SOURCES
     src/main.cpp
+    src/cheats.cpp
     src/rex_engine_monitor.cpp
 )
 
