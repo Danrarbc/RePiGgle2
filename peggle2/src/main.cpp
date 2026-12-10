@@ -6146,7 +6146,97 @@ extern "C" REX_FUNC(sub_8241C5F8) {
 // Gamepad polling & input injection (0x8260D410)
 // ---------------------------------------------------------------------------
 DECLARE_REX_FUNC(sub_8260D410);
+DECLARE_REX_FUNC(sub_8260D408);
 static std::atomic<int> g_wheel_delta{0};
+
+// RePiGgle2: REPIGGLE2_KEYBOARD_AS_PAD2=1 makes the keyboard a second
+// controller (user index 1), e.g. for Duel with one physical pad. The keyboard
+// bindings then come off controller 1; the mouse stays on controller 1.
+static bool KeyboardAsPad2() {
+  static const bool on = [] {
+    const char* e = std::getenv("REPIGGLE2_KEYBOARD_AS_PAD2");
+    return e && e[0] && e[0] != '0';
+  }();
+  return on;
+}
+
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+// Fills an XINPUT_STATE for controller 2 from the keyboard. Same keys as the
+// controller-1 bindings: WASD/arrows = d-pad (A/D also left stick, W/S also
+// left stick in gameplay), Space/Enter = A, Backspace/Tab = B, E/Q = X,
+// F = Y, Esc = Start, Shift = LT.
+static void WriteKeyboardPad2(uint8_t* base, uint32_t state_ptr) {
+  static uint32_t s_packet = 1;
+  static uint16_t s_prev_buttons = 0;
+  static uint8_t s_prev_lt = 0;
+  static int16_t s_prev_lx = 0, s_prev_ly = 0;
+#ifdef _WIN32
+  HWND fg = GetForegroundWindow();
+  DWORD proc_id = 0;
+  if (fg) GetWindowThreadProcessId(fg, &proc_id);
+  const bool active = proc_id == GetCurrentProcessId();
+#else
+  const bool active = g_host_keys.focused();
+#endif
+  uint16_t buttons = 0;
+  uint8_t lt = 0;
+  int16_t lx = 0, ly = 0;
+  if (active && !g_menu_open.load(std::memory_order_relaxed)) {
+    const bool in_gameplay = rex_monitor::IsInGameplay() &&
+                             (rex_monitor::GetCurrentScreenId() == SCREEN_GAMEPLAY);
+    if (PeggleKeyDown('W') || PeggleKeyDown(VK_UP)) buttons |= 0x0001;
+    if (PeggleKeyDown('S') || PeggleKeyDown(VK_DOWN)) buttons |= 0x0002;
+    if (PeggleKeyDown('A') || PeggleKeyDown(VK_LEFT)) { buttons |= 0x0004; lx = -30000; }
+    if (PeggleKeyDown('D') || PeggleKeyDown(VK_RIGHT)) { buttons |= 0x0008; lx = 30000; }
+    if (in_gameplay) {
+      if (buttons & 0x0001) ly = 30000;
+      else if (buttons & 0x0002) ly = -30000;
+    }
+    if (PeggleKeyDown(VK_ESCAPE)) buttons |= 0x0010;
+    if (PeggleKeyDown(VK_SPACE) || PeggleKeyDown(VK_RETURN)) buttons |= 0x1000;
+    if (PeggleKeyDown(VK_BACK) || PeggleKeyDown(VK_TAB)) buttons |= 0x2000;
+    if (PeggleKeyDown('E') || PeggleKeyDown('Q')) buttons |= 0x4000;
+    if (PeggleKeyDown('F')) buttons |= 0x8000;
+    if (PeggleKeyDown(VK_LSHIFT) || PeggleKeyDown(VK_SHIFT)) lt = 255;
+  }
+  if (buttons != s_prev_buttons || lt != s_prev_lt || lx != s_prev_lx || ly != s_prev_ly) {
+    ++s_packet;
+  }
+  s_prev_buttons = buttons;
+  s_prev_lt = lt;
+  s_prev_lx = lx;
+  s_prev_ly = ly;
+  REX_STORE_U32(state_ptr, s_packet);
+  REX_STORE_U16(state_ptr + 4, buttons);
+  REX_STORE_U8(state_ptr + 6, lt);
+  REX_STORE_U8(state_ptr + 7, 0);
+  REX_STORE_U16(state_ptr + 8, static_cast<uint16_t>(lx));
+  REX_STORE_U16(state_ptr + 10, static_cast<uint16_t>(ly));
+  REX_STORE_U16(state_ptr + 12, 0);
+  REX_STORE_U16(state_ptr + 14, 0);
+}
+
+// XamInputGetCapabilities(user, flags, caps): report a standard gamepad on
+// user index 1 when the keyboard is controller 2.
+extern "C" REX_FUNC(sub_8260D408) {
+  const uint32_t user_index = ctx.r3.u32;
+  const uint32_t caps = ctx.r5.u32;
+  if (KeyboardAsPad2() && user_index == 1 && caps) {
+    REX_STORE_U8(caps + 0, 1);       // Type: XINPUT_DEVTYPE_GAMEPAD
+    REX_STORE_U8(caps + 1, 1);       // SubType: XINPUT_DEVSUBTYPE_GAMEPAD
+    REX_STORE_U16(caps + 2, 0);      // Flags
+    REX_STORE_U16(caps + 4, 0xF3FF); // Gamepad.wButtons
+    REX_STORE_U8(caps + 6, 0xFF);
+    REX_STORE_U8(caps + 7, 0xFF);
+    for (uint32_t off = 8; off < 16; off += 2) REX_STORE_U16(caps + off, 0xFFC0);
+    REX_STORE_U16(caps + 16, 0);     // no rumble
+    REX_STORE_U16(caps + 18, 0);
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_8260D408(ctx, base);
+}
+#endif
 
 #ifdef _WIN32
 static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -6179,6 +6269,14 @@ extern "C" REX_FUNC(sub_8260D410) {
   uint32_t user_index = ctx.r3.u32;
   uint32_t state_ptr = ctx.r4.u32;
   __imp__sub_8260D410(ctx, base);
+
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+  if (state_ptr && user_index == 1 && KeyboardAsPad2()) {
+    WriteKeyboardPad2(base, state_ptr);
+    ctx.r3.u64 = 0;
+    return;
+  }
+#endif
 
   if (state_ptr && user_index == 0) {
     static uint32_t s_virtual_packet = 1000;
@@ -6854,6 +6952,7 @@ extern "C" REX_FUNC(sub_8260D410) {
         if (!menu_open) {
           uint16_t kb_action_mask = 0;
 #if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+          if (!KeyboardAsPad2()) {
           if (PeggleKeyDown('A') || PeggleKeyDown(VK_LEFT)) {
             mouse_buttons |= 0x0004;
             mouse_stick_x = -30000;
@@ -6906,6 +7005,7 @@ extern "C" REX_FUNC(sub_8260D410) {
             mouse_buttons |= 0x2000;
             kb_action_mask |= 0x2000;
           }
+          }  // !KeyboardAsPad2()
 #endif
 
           const uint16_t kb_edge =
