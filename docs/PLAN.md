@@ -1,0 +1,57 @@
+# RePiGgle2 plan
+
+Goal: Peggle 2 playable at 60 fps (or a steady 30) on a 2 GB Raspberry Pi 4, by replacing the SDK's Xenos GPU emulation with a native renderer.
+
+Testing: everything is built and checked on Linux x86-64 first, then cross-compiled for ARM64 and tried on a Pi 4 running Batocera.
+
+## Phase 0: repo setup (done)
+
+- Import Peggle 2 Recomp with history, at the `linux-build-fixes` head.
+- Upstream CI made manual-only.
+- Scoping report: [SCOPING.md](SCOPING.md).
+
+## Phase 1: shadow hooks
+
+Strong overrides of the Direct3D functions found by the runtime trace (see the function map in SCOPING.md). Each one decodes and logs its arguments, then calls the original recompiled function, so the game still renders through the SDK. This confirms what every function takes before anything depends on it.
+
+- BeginVertices / EndVertices `826221A0` / `82622190`
+- Render-state table entries (`82618388`, `826182F8`, others found through the table built by `82628C6C`)
+- SetTexture `8261D0A0`, fetch-constant setup `826118F8` / `82616B00`
+- Stream / shader binding `8261AD10`
+- SetRenderTarget `8261B1D0` / `8261AE40` / `8261B4A8`
+- Clear `8261EE00`
+- Resolve `82622140` / `82620FE8`
+- Present `8261F990` / `8261FE48` (`8261FE50` is already hooked)
+- CreateDevice `8261DAB0`, resource create `8261CE48` / `8261CF68`, the `82457600` group, lock / unlock `8261C818` / `8261CE28`, `8261B5E8` / `82616898`
+- Video draw `82622660`
+
+Built behind a CMake option (`REPIGGLE2_SHADOW_HOOKS`), off by default.
+
+Done when: a full session's log explains every per-frame call (vertex format, shader hashes, texture addresses and formats, render targets) with nothing unaccounted for.
+
+## Phase 2: native backend on x86-64
+
+- Vulkan 1.1-level backend, no bindless, no descriptor indexing, no BC textures (so it matches the Pi's V3DV limits from the start).
+- 8 hand-written GLSL shaders keyed by ucode hash; 3 vertex layouts with big-endian decode.
+- 2 offscreen render targets (1280×720 and 816×720) plus the swapchain.
+- The game's draws go to the native backend; the SDK GPU plugin is not loaded.
+
+Done when: menus, a level, Fever and a video look right and run at 60 on x86-64.
+
+## Phase 3: textures and Pi packaging
+
+- Untile Xenos textures; transcode DXT5 → ETC2 (EAC) once, cached on disk by texture hash, since the Pi has no BC support.
+- Video `k_8` planes as per-frame uploads.
+- Drop the 512 MiB GPU memory mirror.
+- ARM64 cross-compile and a Batocera ports package.
+
+## Phase 4: Pi tuning
+
+- Measure frame time (CPU and V3D) and memory on the Pi.
+- Fix what the measurements show.
+
+## Rules for this repo
+
+- Commits that touch shared code should be easy to send upstream.
+- Don't copy code from GPL projects (Unleashed Recompiled is GPL-3.0). XenosRecomp is MIT but isn't expected to be needed.
+- Nothing is submitted to rexglue-sdk from here.

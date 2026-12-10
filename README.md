@@ -1,55 +1,30 @@
-# Peggle 2 Recompilation
+# RePiGgle2
 
-[![Listed on PlayPorted](https://playported.com/badge.svg)](https://playported.com/ports/2465-peggle-2/)
+A Raspberry Pi 4 focused build of the [Peggle 2 static recompilation](https://github.com/Goaisim/Peggle-2-Recomp) (Xbox 360 → native, built on [ReXGlue](https://github.com/rexglue/rexglue-sdk)). The "2" is for Peggle 2; the name leaves room for a Peggle 1 counterpart.
 
-Static Xbox 360 recompilation of *Peggle 2* powered by [ReXGlue](https://github.com/rexglue/rexglue-sdk) with native **Windows (x64 D3D12 / Vulkan)** and **iOS (ARM64 Metal)** builds. Built with gemini 4 neon assistance
+The upstream recomp already runs on a 2 GB Pi 4 under Batocera, but it is GPU-bound and unplayable: the SDK emulates the Xenos GPU, keeps a 512 MiB GPU-side mirror of guest memory (the Pi's V3DV driver has no sparse binding), and decompresses every DXT texture to RGBA8 (V3DV has no BC support). RePiGgle2 replaces that emulation with a **small native renderer** written for exactly what Peggle 2 draws: 8 trivial shaders, 3 texture formats and 2 render-to-texture copies.
 
-> **No retail game files are included or distributed.** Both releases ship asset-free; you must supply your own legally dumped copy of *Peggle 2* (Xbox 360).
+> **No game files are included.** You need your own legally dumped copy of *Peggle 2* (Xbox 360, title `58411436`).
 
-## Downloads & Launcher Support
+## Status
 
-Download the latest rolling prerelease packages (`latest-windows`, `latest-ios`) or versioned releases (`v*`) from the [Releases](../../releases) page:
+Early work. Nothing here is faster than upstream yet. See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/SCOPING.md](docs/SCOPING.md) for the measurements behind them.
 
-- **Windows (`Peggle2-Windows-x64.zip`)**: x64 D3D12 & Vulkan with AMD FSR 1.0 upscaling/sharpening, integrated-GPU RTV/FBO fastpath, 40/60/72/120/144/Uncapped FPS modes (`1.00x` guest physics speed), and bundled **`recomplauncher.json`** for [RecompLauncher](https://recomplauncher.com) (Level 2 SDK: automated game verification, in-launcher settings, cache clearing, and `RECOMPLAUNCHER_DATA` save/log isolation).
-- **iOS (`Peggle2-iOS.ipa`)**: Unsigned ARM64 Metal build; sideload with AltStore / SideStore / Sideloadly preserving `extended-virtual-addressing` and `increased-memory-limit` entitlements.
-- Linux, Android, and macOS are coming soon (though i dont have a mac so i cant promise great performance without help in issues)
+| Target | State |
+|---|---|
+| Linux x86-64 (development and testing) | Runs at 60 fps with the SDK GPU path |
+| Raspberry Pi 4 (Batocera, ARM64) | Runs with the SDK GPU path; too slow to play |
 
-## Supplying Your Game Files
+## Building
 
-Supported Xbox 360 *Peggle 2* (`58411436`) formats on both platforms:
-- **Extracted game folder** containing `Default.xex` and `main.rsb`
-- **Xbox 360 `.iso`** image (GDFX)
-- **Single-file XBLA STFS container** (`LIVE` / `PIRS` / `CON `)
+Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and `peggle2/CMakePresets.json`. The native renderer will be a build option (the SDK GPU path stays available as a fallback).
 
-### Windows x64
-1. Install through **RecompLauncher** or extract `Peggle2-Windows-x64.zip` anywhere.
-2. Launch `peggle2.exe`:
-   - **First-launch picker**: Click **Browse Folder...** or **Browse ISO / XEX / XBLA...** when prompted. Your selection is saved to `peggle2.toml` (`game_path`) for future launches.
-   - **Auto-detect**: Place your game folder, `.iso`, or XBLA container inside a `./game/` folder next to `peggle2.exe`.
-   - **CLI / Drag-and-drop**: Run `peggle2.exe --game "<path>"` or drag a folder, `.iso`, XBLA container, or `Default.xex` onto `peggle2.exe`.
-   - Press **F1** in-game for Graphics (**D3D12** / **Vulkan**, **FSR 1.0**, **EDRAM Mode**, **40 Hz** / **VSync**), Controls, HUD, and **Change Game Source**.
+## Relationship to upstream
 
-### iOS (ARM64)
-1. Sideload `Peggle2-iOS.ipa` onto your iPhone/iPad (iOS 16+).
-2. Provide game files using either option:
-   - **Native in-app picker**: Tap **Select Game Folder** or **Select .ISO / .XEX File** on first launch (saved via security-scoped bookmark; iOS App Sandbox requires choosing the containing folder or a single `.iso`/STFS file rather than an isolated `Default.xex`).
-   - **Files app**: Copy your extracted files, `.iso`, or XBLA container into `Files -> On My iPhone -> Peggle 2 -> game`.
-3. Use the vertical right pillarbox column for touch **FIRE (A)**, **B**, **Start**, **HUD**, and **F1 Menu** (touch-friendly Settings + **Change Game Source** anytime).
+RePiGgle2 started from Peggle 2 Recomp at its `linux-build-fixes` branch (Linux build fixes, mouse and keyboard input), with full history kept. Fixes that aren't Pi-specific are meant to go back upstream. Upstream's Windows and iOS CI workflows are kept but only run when started by hand, so this repo doesn't publish Peggle 2 Recomp releases.
 
-### ROADMAP (In Order):
-1. Native Renderer
-2. All Platforms
-3. Simplified and Stylized Menus
-4. Cheats (Infinite Balls, Infinite Power Up Ball, All Purple, Green, Orange, or Blue Pegs, Beat Level Instantly, and more [Please Reccomend More])
-5. Mods (Mainly Texture Based, and Possibly Character Based Editing)
-6. Custom Levels (with an external level creator)
-7. Browser Support???
-8. Android Tv Support???
+## Credits and license
 
-### ALSO
-Make sure to report all bugs that you find in issues. i have tested the game on my iPhone 16 Pro, my Powerspec g910, my asus rog strix g 16, my friends legion go original, and a school provided windows laptop with minimal specs. all perform well as of now, and small graphical glitches appear on the iOS version. also make sure to give recommendations. im also making a blitz the league II recomp, and am willing to do more recomps, just not more then two actively maintained at once. so once i flesh out both peggle 2 and blitzII, i will work on another game, which might be the ps3 game PAIN. Thank you for viewing!
-
-## Credits & License
-
-- Built on [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay and the [Xenia](https://xenia.jp) project by Ben Vanik & contributors.
-- Released under the [MIT License](LICENSE).
+- [Peggle 2 Recomp](https://github.com/Goaisim/Peggle-2-Recomp) by Goaisim.
+- [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay, and the [Xenia](https://xenia.jp) project by Ben Vanik and contributors.
+- Released under the [MIT License](LICENSE). Code from GPL projects (for example Unleashed Recompiled) must not be copied in.

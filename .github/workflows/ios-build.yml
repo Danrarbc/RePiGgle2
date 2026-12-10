@@ -1,26 +1,8 @@
 name: iOS Build (.ipa)
 
 on:
-  push:
-    branches: [ main, master ]
-    tags:
-      - 'v*'
-    paths:
-      - 'peggle2/src/**'
-      - 'peggle2/ios/**'
-      - 'peggle2/generated/**'
-      - 'peggle2/CMakeLists.txt'
-      - 'peggle2/resources/**'
-      - '.github/workflows/ios-build.yml'
-  pull_request:
-    branches: [ main, master ]
-    paths:
-      - 'peggle2/src/**'
-      - 'peggle2/ios/**'
-      - 'peggle2/generated/**'
-      - 'peggle2/CMakeLists.txt'
-      - 'peggle2/resources/**'
-      - '.github/workflows/ios-build.yml'
+  # RePiGgle2: upstream's Windows/iOS release builds run only when started by hand,
+  # so pushes here don't publish Peggle 2 Recomp releases under this repo.
   workflow_dispatch:
     inputs:
       release_tag:

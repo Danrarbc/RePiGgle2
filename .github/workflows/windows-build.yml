@@ -1,36 +1,8 @@
 name: Windows Build (x64)
 
 on:
-  push:
-    branches: [ main, master ]
-    tags:
-      - 'v*'
-    paths:
-      - 'peggle2/src/**'
-      - 'peggle2/resources/**'
-      - 'peggle2/generated/**'
-      - 'peggle2/CMakeLists.txt'
-      - 'peggle2/CMakePresets.json'
-      - 'peggle2/peggle2.toml'
-      - 'peggle2/peggle2_functions.toml'
-      - 'peggle2/peggle2_manifest.toml'
-      - 'peggle2/ios/rexglue-sdk.patch'
-      - 'recomplauncher.json'
-      - '.github/workflows/windows-build.yml'
-  pull_request:
-    branches: [ main, master ]
-    paths:
-      - 'peggle2/src/**'
-      - 'peggle2/resources/**'
-      - 'peggle2/generated/**'
-      - 'peggle2/CMakeLists.txt'
-      - 'peggle2/CMakePresets.json'
-      - 'peggle2/peggle2.toml'
-      - 'peggle2/peggle2_functions.toml'
-      - 'peggle2/peggle2_manifest.toml'
-      - 'peggle2/ios/rexglue-sdk.patch'
-      - 'recomplauncher.json'
-      - '.github/workflows/windows-build.yml'
+  # RePiGgle2: upstream's Windows/iOS release builds run only when started by hand,
+  # so pushes here don't publish Peggle 2 Recomp releases under this repo.
   workflow_dispatch:
     inputs:
       release_tag:
