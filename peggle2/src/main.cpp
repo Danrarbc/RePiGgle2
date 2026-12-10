@@ -265,6 +265,14 @@ enum GraphicsApiOption {
   kApiVulkan = 1,
   kApiCount = 2,
 };
+// D3D12 exists only on Windows. Elsewhere the setting defaults to Vulkan, and
+// a stored D3D12 value (e.g. a settings file saved with the Windows default)
+// is treated as Vulkan instead of asking for a backend that isn't built.
+#ifdef _WIN32
+constexpr int kApiDefault = kApiD3D12;
+#else
+constexpr int kApiDefault = kApiVulkan;
+#endif
 
 struct FsrSharpPreset {
   float reduction;
@@ -325,7 +333,7 @@ static std::atomic<int> g_opt_touch_controls{kTouchControlsShow};  // Show corne
 static std::atomic<int> g_opt_low_power_scale{1};  // Auto 0.75x in Low Power Mode / Serious thermal
 #else
 static std::atomic<int> g_opt_edram_mode{kEdramAuto};  // Auto (RTV/FBO on iGPU) / RTV / ROV
-static std::atomic<int> g_opt_graphics_api{kApiD3D12}; // D3D12 / Vulkan (Restart Required)
+static std::atomic<int> g_opt_graphics_api{kApiDefault}; // D3D12 / Vulkan (Restart Required)
 static std::atomic<int> g_opt_fsr_sharp{kDefaultFsrSharpIdx}; // 0.20 stops default
 #endif
 
@@ -399,7 +407,7 @@ static const SettingEntry kSettingEntries[kMenuItemCount] = {
   { "low_power_scale", &g_opt_low_power_scale, 1,                  2 },
 #else
   { "edram_mode",    &g_opt_edram_mode,     kEdramAuto,            kEdramCount },
-  { "graphics_api",  &g_opt_graphics_api,   kApiD3D12,             kApiCount },
+  { "graphics_api",  &g_opt_graphics_api,   kApiDefault,           kApiCount },
   { "fsr_sharp",     &g_opt_fsr_sharp,      kDefaultFsrSharpIdx,   kFsrSharpCount },
 #endif
 };
@@ -591,6 +599,10 @@ static const char* GetActiveGraphicsApiName() {
 }
 
 static void ApplyGraphicsApiSetting(int api, bool persist_toml) {
+#ifndef _WIN32
+  api = kApiVulkan;
+  g_opt_graphics_api.store(kApiVulkan, std::memory_order_relaxed);
+#endif
   const char* val = (api == kApiVulkan) ? "vulkan" : "d3d12";
   if (persist_toml) {
     std::filesystem::path cfg = g_active_config_path;
@@ -810,7 +822,7 @@ static void ResetUserSettings() {
   }
 #if !REX_PLATFORM_IOS
   ApplyEdramModeSetting(kEdramAuto, true);
-  ApplyGraphicsApiSetting(kApiD3D12, true);
+  ApplyGraphicsApiSetting(kApiDefault, true);
   ApplyFsrSharpnessSetting(kDefaultFsrSharpIdx, true);
   ApplyTexFilterSetting(kDefaultTexFilter, true);
 #endif
