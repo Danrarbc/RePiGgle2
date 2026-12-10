@@ -1025,6 +1025,8 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
     pb.misc[0] = 1.0f / float(vp_w_);
     pb.misc[1] = -1.0f / float(vp_h_);
   }
+  pb.misc[2] = float(std::max(vp_w_, 1u));  // video: pixels -> clip space
+  pb.misc[3] = float(std::max(vp_h_, 1u));
   vkCmdPushConstants(cmd_, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                      kPushSize, &pb);
   VkBuffer vb = vertices_.buffer;

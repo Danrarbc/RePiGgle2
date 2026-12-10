@@ -110,6 +110,18 @@ void SubmitPending(uint8_t* base) {
   g_vertex_scratch.resize(ndw);
   for (uint32_t i = 0; i < ndw; ++i) g_vertex_scratch[i] = LD32(p.vptr + 4 * i);
   d.vertices = g_vertex_scratch.data();
+  if (d.ps == PixelShader::kVideo) {
+    static bool logged = false;
+    if (!logged && ndw >= 20) {
+      logged = true;
+      float f[20];
+      std::memcpy(f, d.vertices, sizeof(f));
+      std::printf("[RP2-NATIVE] first video quad (x y z u v): %g %g %g %g %g | %g %g %g %g %g | "
+                  "%g %g %g %g %g | %g %g %g %g %g\n",
+                  f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
+                  f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
+    }
+  }
 
   for (int i = 0; i < 16; ++i) d.vs_c[i] = LdF32(base, p.dev + 1920 + 4 * i);
   for (int i = 0; i < 20; ++i) d.ps_c[i] = LdF32(base, p.dev + 6016 + 4 * i);
