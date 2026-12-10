@@ -1,0 +1,154 @@
+// RePiGgle2 Phase 2b: present mode (REPIGGLE2_NATIVE_PRESENT=1).
+//
+// The native renderer's frames become what the window shows, and the SDK GPU
+// path stops rendering:
+//
+// - The renderer runs on the SDK's Vulkan device (the presenter's), and each
+//   frame is drawn into the presenter's guest output image through
+//   Presenter::RefreshGuestOutput, the same entry point the SDK's command
+//   processor uses at a swap. The SDK window, overlay, settings menu and
+//   scaling effects keep working.
+// - Every frame's swap packet is marked "skip", which the SDK already
+//   supports for its adaptive frameskip: the command processor still parses
+//   the command stream (so fences, interrupts and frame pacing behave as
+//   before) but skips draws, resolves and its own present. That needs the
+//   adaptive_frameskip setting on, so present mode forces it on.
+//
+// Only built with -DREPIGGLE2_NATIVE=ON; without the environment variable the
+// native renderer stays in mirror mode and nothing here changes behaviour.
+
+#include "generated/default/peggle2_init.h"
+
+// SDK headers before native_renderer.h: the SDK's Vulkan header setup
+// (VK_NO_PROTOTYPES, beta extensions) has to come first.
+#include <rex/cvar.h>
+#include <rex/runtime.h>
+#include <rex/system/interfaces/graphics.h>
+#include <rex/ui/flags.h>
+#include <rex/ui/presenter.h>
+#include <rex/ui/vulkan/device.h>
+#include <rex/ui/vulkan/instance.h>
+#include <rex/ui/vulkan/presenter.h>
+
+#include "native_renderer.h"
+
+#include <dlfcn.h>
+
+#include <atomic>
+#include <cstdio>
+
+namespace repiggle2::native {
+namespace {
+
+void Log(const char* msg) {
+  std::printf("[RP2-NATIVE] %s\n", msg);
+  std::fflush(stdout);
+}
+
+rex::ui::vulkan::VulkanPresenter* SdkPresenter() {
+  auto* rt = rex::Runtime::instance();
+  if (!rt) return nullptr;
+  auto* gs = rt->graphics_system();
+  if (!gs || gs->name() != "Vulkan") return nullptr;
+  return static_cast<rex::ui::vulkan::VulkanPresenter*>(gs->presenter());
+}
+
+}  // namespace
+
+bool GetSdkDevice(ExternalDevice* out) {
+  auto* presenter = SdkPresenter();
+  if (!presenter) {
+    Log("present mode: no Vulkan presenter (is the graphics API set to Vulkan?)");
+    return false;
+  }
+  const rex::ui::vulkan::VulkanDevice* dev = presenter->vulkan_device();
+  if (!dev) return false;
+  if (!dev->properties().dynamicRendering) {
+    Log("present mode: the SDK's Vulkan device doesn't have dynamic rendering enabled");
+    return false;
+  }
+  // The renderer calls the Vulkan loader's exported functions directly, which
+  // is only valid if the SDK loaded the same loader library.
+  void* loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
+  void* ours = loader ? dlsym(loader, "vkGetInstanceProcAddr") : nullptr;
+  if (loader) dlclose(loader);
+  if (!ours ||
+      reinterpret_cast<void*>(dev->vulkan_instance()->functions().vkGetInstanceProcAddr) != ours) {
+    Log("present mode: the SDK uses a different Vulkan loader than RePiGgle2");
+    return false;
+  }
+  out->instance = dev->vulkan_instance()->instance();
+  out->physical_device = dev->physical_device();
+  out->device = dev->device();
+  out->queue_family = dev->queue_family_graphics_compute();
+  out->with_queue = [dev](const std::function<void(VkQueue)>& fn) {
+    const auto acquisition = dev->AcquireQueue(dev->queue_family_graphics_compute(), 0);
+    fn(acquisition.queue());
+  };
+  out->cmd_begin_rendering = dev->functions().vkCmdBeginRendering;
+  out->cmd_end_rendering = dev->functions().vkCmdEndRendering;
+  // The SDK doesn't enable textureCompressionBC (it decodes BC itself).
+  out->bc_textures = false;
+  return out->cmd_begin_rendering && out->cmd_end_rendering;
+}
+
+// Called at the game's Present (8261F990) instead of Renderer::EndFrame.
+void PresentFrame(Renderer* r) {
+  auto* presenter = SdkPresenter();
+  if (!presenter || !r->HasFrame()) {
+    r->EndFrame(nullptr);
+    return;
+  }
+  bool ended = false;
+  presenter->RefreshGuestOutput(
+      1280, 720, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& context) {
+        auto& vk_context =
+            static_cast<rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(
+                context);
+        context.SetIs8bpc(true);
+        PresentTarget t;
+        t.image = vk_context.image();
+        t.view = vk_context.image_view();
+        t.format = rex::ui::vulkan::VulkanPresenter::kGuestOutputFormat;
+        t.width = 1280;
+        t.height = 720;
+        t.written_before = vk_context.image_ever_written_previously();
+        r->EndFrame(&t);
+        ended = true;
+        return true;
+      });
+  if (!ended) r->EndFrame(nullptr);
+}
+
+}  // namespace repiggle2::native
+
+// VdSwap (the kernel import) writes the swap packet into the ring buffer; its
+// last dword is the "skip this frame's GPU work" flag. In present mode set it
+// on every frame, before the command processor can see the packet. The SDK's
+// own VdSwap is in librexruntime.so; this definition takes precedence for the
+// game's call and reaches the original through RTLD_NEXT.
+extern "C" void __imp__VdSwap(PPCContext& __restrict ctx, uint8_t* base) {
+  using VdSwapFn = void (*)(PPCContext&, uint8_t*);
+  static const VdSwapFn original =
+      reinterpret_cast<VdSwapFn>(dlsym(RTLD_NEXT, "__imp__VdSwap"));
+  const uint32_t buffer = ctx.r3.u32;
+  original(ctx, base);
+  if (!repiggle2::native::PresentMode() || !repiggle2::native::Renderer::Get()) return;
+
+  // Packet layout written by VdSwap: [0..6] fetch constant, [7] PM4_XE_SWAP
+  // header, [8] 'SWAP', [9] front buffer, [10] width, [11] height, [12] skip.
+  constexpr uint32_t kSwapSignature = 0x53574150u;  // 'SWAP'
+  if (REX_LOAD_U32(buffer + 8 * 4) != kSwapSignature) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      std::printf("[RP2-NATIVE] VdSwap packet not where expected; the SDK keeps presenting\n");
+      std::fflush(stdout);
+    }
+    return;
+  }
+  REXCVAR_SET(adaptive_frameskip, true);
+  REX_STORE_U32(buffer + 12 * 4, 1u);
+  if (auto* rt = rex::Runtime::instance()) {
+    if (auto* gs = rt->graphics_system()) gs->set_skip_gpu_draw(true);
+  }
+}

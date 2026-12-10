@@ -45,11 +45,15 @@ Code: `peggle2/src/repiggle2/native/`, built with `-DREPIGGLE2_NATIVE=ON`.
 - 3 hand-written pixel shaders (textured, colour, video) and 2 vertex shaders, chosen by ucode size; vertices byteswapped from guest memory.
 - Render targets keyed by guest surface, resolve destinations by texture address; Resolve is a GPU copy.
 
-**2a, mirror mode.** The SDK GPU path still renders and presents the game. The native renderer draws the same frames offscreen in its own Vulkan device and writes some as PPM files, to compare against the game.
+**2a, mirror mode (default).** The SDK GPU path still renders and presents the game. The native renderer draws the same frames offscreen in its own Vulkan device and writes some as PPM files, to compare against the game.
 
 **2a status: done.** On an RX 6600 XT (RADV), the dumped frames match the game for the intro videos, menus, world map, a full level with Extreme Fever, the victory screen and a cutscene. DXT5 atlases are right with no byteswap. Video quads arrive in screen-space pixels (-0.5 .. 1279.5).
 
-**2b, cut-over.** The native renderer presents to the window; the SDK's command processor stops receiving work (its fences and interrupts faked, or a minimal command processor kept as a fallback).
+**2b, cut-over (current).** `REPIGGLE2_NATIVE_PRESENT=1`: the native renderer runs on the SDK's Vulkan device and draws each frame into the SDK presenter's guest output (`Presenter::RefreshGuestOutput`), so the SDK window, overlay and scaling options stay. Every VdSwap packet is marked "skip", the flag the SDK's adaptive frameskip already uses: the command processor keeps parsing the command stream (fences, interrupts and pacing unchanged) but skips draws, resolves and its own present. No fence faking needed.
+
+The SDK's device doesn't enable BC textures, so DXT5 atlases are decoded to RGBA8 on the CPU in this mode (pixel-identical to BC3 in the smoke test). On the Pi this is replaced by ETC2 in Phase 3, which needs the SDK device to enable `textureCompressionETC2`, a one-line change in RePiGgle2's own SDK copy.
+
+Still to do in 2b: measure frame time with the SDK's GPU work skipped; then decide whether the command processor's remaining parsing cost matters enough to replace it.
 
 Done when: menus, a level, Fever and a video look right and run at 60 on x86-64.
 

@@ -44,10 +44,11 @@ if(REPIGGLE2_SHADOW_HOOKS)
     list(APPEND PEGGLE2_SOURCES src/repiggle2/shadow_hooks.cpp)
 endif()
 
-# RePiGgle2 Phase 2: the native Vulkan renderer. For now it runs in "mirror"
-# mode: the SDK GPU path still renders the game, and the native renderer draws
-# the same frames offscreen for comparison. See src/repiggle2/native/.
-option(REPIGGLE2_NATIVE "Build the RePiGgle2 native renderer (mirror mode)" OFF)
+# RePiGgle2 Phase 2: the native Vulkan renderer. By default it runs in
+# "mirror" mode (the SDK GPU path still renders the game, the native renderer
+# draws the same frames offscreen); REPIGGLE2_NATIVE_PRESENT=1 at run time
+# presents the native frames instead. See src/repiggle2/native/.
+option(REPIGGLE2_NATIVE "Build the RePiGgle2 native renderer" OFF)
 if(REPIGGLE2_NATIVE)
     if(REPIGGLE2_SHADOW_HOOKS)
         message(FATAL_ERROR "REPIGGLE2_NATIVE and REPIGGLE2_SHADOW_HOOKS hook the same "
@@ -59,7 +60,8 @@ if(REPIGGLE2_NATIVE)
     set(REPIGGLE2_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/repiggle2_shaders")
     file(MAKE_DIRECTORY "${REPIGGLE2_SHADER_OUT}")
     set(REPIGGLE2_SHADER_HEADERS)
-    foreach(shader sprite.vert sprite_tex.frag sprite_color.frag video.vert video.frag)
+    foreach(shader sprite.vert sprite_tex.frag sprite_color.frag video.vert video.frag
+                   present.vert present.frag)
         string(REPLACE "." "_" shader_id "${shader}")
         set(header "${REPIGGLE2_SHADER_OUT}/${shader_id}.h")
         add_custom_command(
@@ -74,6 +76,7 @@ if(REPIGGLE2_NATIVE)
     list(APPEND PEGGLE2_SOURCES
         src/repiggle2/native/native_renderer.cpp
         src/repiggle2/native/native_hooks.cpp
+        src/repiggle2/native/native_present.cpp
         ${REPIGGLE2_SHADER_HEADERS})
 endif()
 
@@ -322,7 +325,12 @@ endif()
 target_include_directories(peggle2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(REPIGGLE2_NATIVE)
     target_include_directories(peggle2 PRIVATE "${REPIGGLE2_SHADER_OUT}")
-    target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan)
+    target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+    # native_present.cpp includes the SDK's Vulkan presenter headers, which
+    # need renderdoc_app.h.
+    if(TARGET rex::renderdoc)
+        target_link_libraries(peggle2 PRIVATE rex::renderdoc)
+    endif()
 endif()
 execute_process(
     COMMAND "${CMAKE_COMMAND}"

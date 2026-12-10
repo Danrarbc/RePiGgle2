@@ -8,13 +8,20 @@
 // This header knows nothing about the game or the SDK. native_hooks.cpp reads
 // the game's Direct3D state and feeds it in as plain descriptions.
 //
-// Phase 2a ("mirror" mode): the SDK GPU path still renders and presents the
-// game. This renderer draws the same frames offscreen, headless, so its output
-// can be compared (REPIGGLE2_NATIVE_DUMP_EVERY writes the frame as a PPM).
+// Two modes:
+//   mirror (default): the SDK GPU path still renders and presents the game;
+//     this renderer draws the same frames offscreen in its own Vulkan device,
+//     so they can be compared (REPIGGLE2_NATIVE_DUMP_EVERY writes PPMs).
+//   present (REPIGGLE2_NATIVE_PRESENT=1): this renderer runs on the SDK's
+//     Vulkan device and its frames are what the window shows; the SDK skips
+//     its own draws, resolves and presents (native_present.cpp).
 
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <cstdint>
+#include <functional>
 
 namespace repiggle2::native {
 
@@ -56,6 +63,36 @@ struct DrawDesc {
   int tex_count = 0;
 };
 
+// A Vulkan device owned by someone else (the SDK), for present mode.
+struct ExternalDevice {
+  VkInstance instance = VK_NULL_HANDLE;
+  VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+  VkDevice device = VK_NULL_HANDLE;
+  uint32_t queue_family = 0;
+  // Runs fn with exclusive use of the queue (the owner's queue lock held).
+  std::function<void(const std::function<void(VkQueue)>& fn)> with_queue;
+  PFN_vkCmdBeginRenderingKHR cmd_begin_rendering = nullptr;
+  PFN_vkCmdEndRenderingKHR cmd_end_rendering = nullptr;
+  bool bc_textures = false;  // textureCompressionBC enabled on the device
+};
+
+// The image the frame is presented into (the SDK presenter's guest output).
+struct PresentTarget {
+  VkImage image = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  VkFormat format = VK_FORMAT_UNDEFINED;
+  uint32_t width = 0, height = 0;
+  bool written_before = false;  // else its contents/layout are undefined
+};
+
+// Present mode: true if REPIGGLE2_NATIVE_PRESENT=1.
+bool PresentMode();
+// Present mode: fills in the SDK's device. Implemented in native_present.cpp.
+bool GetSdkDevice(ExternalDevice* out);
+class Renderer;
+// Present mode: ends the frame by drawing it into the SDK presenter's output.
+void PresentFrame(Renderer* r);
+
 class Renderer {
  public:
   // Creates the renderer on first use. Returns nullptr if Vulkan setup failed
@@ -71,7 +108,11 @@ class Renderer {
   // is_frame: this is the end-of-frame copy into a front-buffer texture.
   virtual void Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h,
                        bool is_frame) = 0;
-  virtual void EndFrame() = 0;
+  // Finishes the frame. With a target, first draws the last frame resolve
+  // into it and leaves it in SHADER_READ_ONLY_OPTIMAL layout.
+  virtual void EndFrame(const PresentTarget* target = nullptr) = 0;
+  // Whether there is a finished frame to present.
+  virtual bool HasFrame() const = 0;
 };
 
 }  // namespace repiggle2::native

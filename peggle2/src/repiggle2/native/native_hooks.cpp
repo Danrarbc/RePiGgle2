@@ -1,9 +1,11 @@
-// RePiGgle2 Phase 2a: feed the game's Direct3D calls to the native renderer.
+// RePiGgle2 Phase 2: feed the game's Direct3D calls to the native renderer.
 //
 // Strong overrides of the same functions the Phase 1 shadow hooks decoded
-// (docs/PHASE1-FINDINGS.md). Each one calls the original first, so the SDK
-// GPU path keeps rendering and presenting the game ("mirror" mode), then hands
-// the same work to repiggle2::native::Renderer, which draws it offscreen.
+// (docs/PHASE1-FINDINGS.md). Each one calls the original (the guest Direct3D
+// code still builds its command stream), then hands the same work to
+// repiggle2::native::Renderer. In mirror mode the SDK GPU path still renders
+// and presents; in present mode (native_present.cpp) the SDK skips its GPU
+// work and the native frames are presented instead.
 //
 // Only built with -DREPIGGLE2_NATIVE=ON.
 //
@@ -237,12 +239,19 @@ extern "C" REX_FUNC(sub_82622140) {
   __imp__sub_82622140(ctx, base);
 }
 
-// Present (first half); the swap itself, 8261FE50, is hooked in main.cpp.
+// Present (first half); the swap itself, 8261FE50, is hooked in main.cpp. In
+// present mode this is where the native frame goes to the window.
 DECLARE_REX_FUNC(sub_8261F990);
 extern "C" REX_FUNC(sub_8261F990) {
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (Renderer* r = Renderer::Get()) r->EndFrame();
+    if (Renderer* r = Renderer::Get()) {
+      if (PresentMode()) {
+        PresentFrame(r);
+      } else {
+        r->EndFrame();
+      }
+    }
   }
   __imp__sub_8261F990(ctx, base);
 }

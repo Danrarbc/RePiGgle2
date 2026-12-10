@@ -15,6 +15,9 @@
 //   REPIGGLE2_NATIVE_DXT_SWAP    byte order for DXT5 atlas data: 0 as stored
 //                                (default), 1 swap bytes in 16-bit units,
 //                                2 swap bytes in 32-bit units
+//   REPIGGLE2_NATIVE_NO_BC=1     decode DXT5 to RGBA8 on the CPU even when the
+//                                device can sample BC3 (always the case in
+//                                present mode: the SDK's device has BC off)
 
 #include "native_renderer.h"
 
@@ -40,6 +43,8 @@ namespace {
 #include "sprite_color_frag.h"
 #include "video_vert.h"
 #include "video_frag.h"
+#include "present_vert.h"
+#include "present_frag.h"
 
 void Log(const char* fmt, ...) {
   std::printf("[RP2-NATIVE] ");
@@ -68,7 +73,7 @@ int EnvInt(const char* name, int fallback) {
   return (e && *e) ? std::atoi(e) : fallback;
 }
 
-constexpr VkDeviceSize kStagingSize = 64ull << 20;
+constexpr VkDeviceSize kStagingSize = 80ull << 20;  // a 4096x4096 RGBA8 atlas fits
 constexpr VkDeviceSize kVertexSize = 32ull << 20;
 constexpr uint32_t kMaxSetsPerFrame = 8192;
 constexpr uint32_t kPushSize = 160;
@@ -143,9 +148,64 @@ VkBlendOp XenosBlendOp(uint32_t op) {
   }
 }
 
+// Decodes BC3/DXT5 blocks (as stored: little-endian) into RGBA8 rows.
+void DecodeDxt5(const uint8_t* src, uint32_t src_row_bytes, uint32_t width, uint32_t height,
+                uint8_t* dst, uint32_t dst_row_bytes) {
+  const uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+  for (uint32_t by = 0; by < bh; ++by) {
+    const uint8_t* block = src + size_t(by) * src_row_bytes;
+    for (uint32_t bx = 0; bx < bw; ++bx, block += 16) {
+      uint8_t a[8];
+      a[0] = block[0];
+      a[1] = block[1];
+      if (a[0] > a[1]) {
+        for (int i = 1; i < 7; ++i) a[i + 1] = uint8_t(((7 - i) * a[0] + i * a[1]) / 7);
+      } else {
+        for (int i = 1; i < 5; ++i) a[i + 1] = uint8_t(((5 - i) * a[0] + i * a[1]) / 5);
+        a[6] = 0;
+        a[7] = 255;
+      }
+      uint64_t abits = 0;
+      for (int i = 0; i < 6; ++i) abits |= uint64_t(block[2 + i]) << (8 * i);
+      const uint16_t c0 = uint16_t(block[8] | (block[9] << 8));
+      const uint16_t c1 = uint16_t(block[10] | (block[11] << 8));
+      uint8_t c[4][3];
+      auto expand = [](uint16_t v, uint8_t* o) {
+        o[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
+        o[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
+        o[2] = uint8_t((v & 31) * 255 / 31);
+      };
+      expand(c0, c[0]);
+      expand(c1, c[1]);
+      for (int k = 0; k < 3; ++k) {  // BC3 colour always uses the 4-colour mode
+        c[2][k] = uint8_t((2 * c[0][k] + c[1][k]) / 3);
+        c[3][k] = uint8_t((c[0][k] + 2 * c[1][k]) / 3);
+      }
+      const uint32_t cbits = uint32_t(block[12]) | (uint32_t(block[13]) << 8) |
+                             (uint32_t(block[14]) << 16) | (uint32_t(block[15]) << 24);
+      for (uint32_t py = 0; py < 4; ++py) {
+        const uint32_t y = by * 4 + py;
+        if (y >= height) break;
+        uint8_t* row = dst + size_t(y) * dst_row_bytes;
+        for (uint32_t px = 0; px < 4; ++px) {
+          const uint32_t x = bx * 4 + px;
+          if (x >= width) break;
+          const uint32_t i = py * 4 + px;
+          const uint8_t* col = c[(cbits >> (2 * i)) & 3];
+          uint8_t* o = row + size_t(x) * 4;
+          o[0] = col[0];
+          o[1] = col[1];
+          o[2] = col[2];
+          o[3] = a[(abits >> (3 * i)) & 7];
+        }
+      }
+    }
+  }
+}
+
 class VulkanRenderer final : public Renderer {
  public:
-  bool Init();
+  bool Init(const ExternalDevice* external);
   ~VulkanRenderer() override = default;  // lives for the whole process
 
   void SetRenderTarget(uint32_t surface, uint32_t width, uint32_t height) override;
@@ -153,7 +213,8 @@ class VulkanRenderer final : public Renderer {
   void Clear(uint32_t flags, uint32_t argb) override;
   void Draw(const DrawDesc& d) override;
   void Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h, bool is_frame) override;
-  void EndFrame() override;
+  void EndFrame(const PresentTarget* target) override;
+  bool HasFrame() const override { return front_address_ != 0; }
 
  private:
   // Setup helpers.
@@ -166,6 +227,9 @@ class VulkanRenderer final : public Renderer {
   void DestroyImage(Image* im);
   VkShaderModule Module(const uint32_t* code, size_t bytes);
   VkPipeline GetPipeline(PixelShader ps, uint32_t topology, uint32_t blend);
+  VkPipeline GetPresentPipeline(VkFormat format);
+  void RecordPresent(const PresentTarget& t);
+  void QueueSubmit(const VkSubmitInfo& si);
 
   // Per-frame command flow.
   void BeginCmd();
@@ -183,8 +247,11 @@ class VulkanRenderer final : public Renderer {
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
   VkDevice device_ = VK_NULL_HANDLE;
-  VkQueue queue_ = VK_NULL_HANDLE;
+  VkQueue queue_ = VK_NULL_HANDLE;  // own device only
   uint32_t queue_family_ = 0;
+  bool external_ = false;
+  ExternalDevice ext_;
+  bool bc_ = false;  // upload DXT5 as BC3 (else decode to RGBA8)
   VkPhysicalDeviceMemoryProperties mem_props_{};
   PFN_vkCmdBeginRenderingKHR cmd_begin_rendering_ = nullptr;
   PFN_vkCmdEndRenderingKHR cmd_end_rendering_ = nullptr;
@@ -204,7 +271,9 @@ class VulkanRenderer final : public Renderer {
   VkPipelineLayout layout_video_ = VK_NULL_HANDLE;
   VkShaderModule mod_sprite_vert_ = VK_NULL_HANDLE, mod_sprite_tex_ = VK_NULL_HANDLE,
                  mod_sprite_color_ = VK_NULL_HANDLE, mod_video_vert_ = VK_NULL_HANDLE,
-                 mod_video_frag_ = VK_NULL_HANDLE;
+                 mod_video_frag_ = VK_NULL_HANDLE, mod_present_vert_ = VK_NULL_HANDLE,
+                 mod_present_frag_ = VK_NULL_HANDLE;
+  std::unordered_map<uint32_t, VkPipeline> present_pipelines_;  // key: format
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
 
   Image white_, black_;
@@ -226,17 +295,42 @@ class VulkanRenderer final : public Renderer {
 // ---------------------------------------------------------------------------
 // Setup
 
-bool VulkanRenderer::Init() {
+bool VulkanRenderer::Init(const ExternalDevice* external) {
   dump_every_ = EnvInt("REPIGGLE2_NATIVE_DUMP_EVERY", 600);
   half_pixel_ = EnvInt("REPIGGLE2_NATIVE_HALF_PIXEL", 1) != 0;
   dxt_swap_ = EnvInt("REPIGGLE2_NATIVE_DXT_SWAP", 0);
-  if (!CreateInstanceAndDevice() || !CreateFrameResources() || !CreatePipelineObjects()) {
+  if (external) {
+    external_ = true;
+    ext_ = *external;
+    instance_ = ext_.instance;
+    phys_ = ext_.physical_device;
+    device_ = ext_.device;
+    queue_family_ = ext_.queue_family;
+    cmd_begin_rendering_ = ext_.cmd_begin_rendering;
+    cmd_end_rendering_ = ext_.cmd_end_rendering;
+    bc_ = ext_.bc_textures;
+    vkGetPhysicalDeviceMemoryProperties(phys_, &mem_props_);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(phys_, &props);
+    Log("using the SDK's Vulkan device: %s", props.deviceName);
+  } else if (!CreateInstanceAndDevice()) {
     return false;
   }
-  Log("ready (mirror mode: the SDK still renders the game; dump_every=%d half_pixel=%d "
-      "dxt_swap=%d)",
-      dump_every_, half_pixel_ ? 1 : 0, dxt_swap_);
+  if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
+  if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
+  Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d)",
+      external_ ? "present mode: native frames go to the window"
+                : "mirror mode: the SDK still renders the game",
+      dump_every_, half_pixel_ ? 1 : 0, bc_ ? "BC3" : "decoded to RGBA8", dxt_swap_);
   return true;
+}
+
+void VulkanRenderer::QueueSubmit(const VkSubmitInfo& si) {
+  if (external_) {
+    ext_.with_queue([&](VkQueue q) { vkQueueSubmit(q, 1, &si, fence_); });
+  } else {
+    vkQueueSubmit(queue_, 1, &si, fence_);
+  }
 }
 
 bool VulkanRenderer::CreateInstanceAndDevice() {
@@ -353,10 +447,7 @@ bool VulkanRenderer::CreateInstanceAndDevice() {
     Log("dynamic rendering entry points missing");
     return false;
   }
-  if (!supported.textureCompressionBC) {
-    Log("note: no BC texture support on this device; DXT5 atlases will be skipped until the "
-        "ETC2 path exists (Phase 3)");
-  }
+  bc_ = supported.textureCompressionBC == VK_TRUE;
   Log("device: %s (Vulkan %u.%u)", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
       VK_API_VERSION_MINOR(props.apiVersion));
   return true;
@@ -530,8 +621,10 @@ bool VulkanRenderer::CreatePipelineObjects() {
   mod_sprite_color_ = Module(spv_sprite_color_frag, sizeof(spv_sprite_color_frag));
   mod_video_vert_ = Module(spv_video_vert, sizeof(spv_video_vert));
   mod_video_frag_ = Module(spv_video_frag, sizeof(spv_video_frag));
+  mod_present_vert_ = Module(spv_present_vert, sizeof(spv_present_vert));
+  mod_present_frag_ = Module(spv_present_frag, sizeof(spv_present_frag));
   return mod_sprite_vert_ && mod_sprite_tex_ && mod_sprite_color_ && mod_video_vert_ &&
-         mod_video_frag_;
+         mod_video_frag_ && mod_present_vert_ && mod_present_frag_;
 }
 
 VkPipeline VulkanRenderer::GetPipeline(PixelShader ps, uint32_t topology, uint32_t blend) {
@@ -675,7 +768,7 @@ void VulkanRenderer::Submit(bool dump) {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
-  vkQueueSubmit(queue_, 1, &si, fence_);
+  QueueSubmit(si);
   vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
   vkResetFences(device_, 1, &fence_);
   vkResetCommandBuffer(cmd_, 0);
@@ -773,8 +866,9 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   if (!t.host || !t.width || !t.height) return false;
   VkFormat fmt;
   uint32_t dst_row, rows, src_row;
+  const bool decode = t.format == kFmtDxt45 && !bc_;
   if (t.format == kFmtDxt45) {
-    fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+    fmt = decode ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC3_UNORM_BLOCK;
     const uint32_t bw = (t.width + 3) / 4, bh = (t.height + 3) / 4;
     dst_row = bw * 16;
     rows = bh;
@@ -806,7 +900,8 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     LogOnce("teximg", "texture image creation failed");
     return false;
   }
-  const VkDeviceSize bytes = VkDeviceSize(dst_row) * rows;
+  const VkDeviceSize bytes =
+      decode ? VkDeviceSize(t.width) * t.height * 4 : VkDeviceSize(dst_row) * rows;
   EndRendering();
   VkDeviceSize off;
   if (!StagingAlloc(bytes, &off)) {
@@ -815,12 +910,27 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     return false;
   }
   uint8_t* dst = staging_.map + off;
-  for (uint32_t y = 0; y < rows; ++y) {
-    std::memcpy(dst + size_t(y) * dst_row, t.host + size_t(y) * src_row, dst_row);
+  std::vector<uint8_t> swapped;
+  const uint8_t* src = t.host;
+  if (t.format == kFmtDxt45 && dxt_swap_ != 0 && decode) {
+    // Byteswap a copy before decoding.
+    swapped.assign(t.host, t.host + size_t(src_row) * rows);
+    for (size_t i = 0; i + 3 < swapped.size(); i += (dxt_swap_ == 1 ? 2 : 4)) {
+      if (dxt_swap_ == 1) std::swap(swapped[i], swapped[i + 1]);
+      else { std::swap(swapped[i], swapped[i + 3]); std::swap(swapped[i + 1], swapped[i + 2]); }
+    }
+    src = swapped.data();
   }
-  if (t.format == kFmtDxt45 && dxt_swap_ == 1) {
+  if (decode) {
+    DecodeDxt5(src, src_row, t.width, t.height, dst, t.width * 4);
+  } else {
+    for (uint32_t y = 0; y < rows; ++y) {
+      std::memcpy(dst + size_t(y) * dst_row, t.host + size_t(y) * src_row, dst_row);
+    }
+  }
+  if (!decode && t.format == kFmtDxt45 && dxt_swap_ == 1) {
     for (VkDeviceSize i = 0; i + 1 < bytes; i += 2) std::swap(dst[i], dst[i + 1]);
-  } else if (t.format == kFmtDxt45 && dxt_swap_ == 2) {
+  } else if (!decode && t.format == kFmtDxt45 && dxt_swap_ == 2) {
     for (VkDeviceSize i = 0; i + 3 < bytes; i += 4) {
       std::swap(dst[i], dst[i + 3]);
       std::swap(dst[i + 1], dst[i + 2]);
@@ -850,11 +960,7 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
     }
     return &it->second;
   }
-  if (t.format == kFmtDxt45) {
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_BC3_UNORM_BLOCK, &fp);
-    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return &white_;
-  } else if (t.format != kFmt8) {
+  if (t.format != kFmtDxt45 && t.format != kFmt8) {
     LogOnce("fmt-" + std::to_string(t.format), "unsupported texture format %u (%ux%u)", t.format,
             t.width, t.height);
     return &white_;
@@ -1064,19 +1170,138 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
   if (is_frame) front_address_ = dest_address;
 }
 
-void VulkanRenderer::EndFrame() {
+VkPipeline VulkanRenderer::GetPresentPipeline(VkFormat format) {
+  auto it = present_pipelines_.find(uint32_t(format));
+  if (it != present_pipelines_.end()) return it->second;
+  VkPipelineShaderStageCreateInfo stages[2]{};
+  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_VERTEX_BIT, mod_present_vert_, "main", nullptr};
+  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_FRAGMENT_BIT, mod_present_frag_, "main", nullptr};
+  VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo ia{
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+  vps.viewportCount = 1;
+  vps.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo rs{
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+  rs.polygonMode = VK_POLYGON_MODE_FILL;
+  rs.cullMode = VK_CULL_MODE_NONE;
+  rs.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineColorBlendAttachmentState ba{};
+  ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+  VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+  cb.attachmentCount = 1;
+  cb.pAttachments = &ba;
+  VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+  ds.dynamicStateCount = 2;
+  ds.pDynamicStates = dyn_states;
+  VkPipelineRenderingCreateInfoKHR rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
+  rci.colorAttachmentCount = 1;
+  rci.pColorAttachmentFormats = &format;
+  VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  gpci.pNext = &rci;
+  gpci.stageCount = 2;
+  gpci.pStages = stages;
+  gpci.pVertexInputState = &vi;
+  gpci.pInputAssemblyState = &ia;
+  gpci.pViewportState = &vps;
+  gpci.pRasterizationState = &rs;
+  gpci.pMultisampleState = &ms;
+  gpci.pColorBlendState = &cb;
+  gpci.pDynamicState = &ds;
+  gpci.layout = layout_sprite_;
+  VkPipeline p = VK_NULL_HANDLE;
+  if (vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &p) != VK_SUCCESS) {
+    LogOnce("present-pipeline", "present pipeline creation failed (format %d)", int(format));
+  }
+  present_pipelines_[uint32_t(format)] = p;
+  return p;
+}
+
+void VulkanRenderer::RecordPresent(const PresentTarget& t) {
+  auto it = resolved_.find(front_address_);
+  if (it == resolved_.end()) return;
+  Image& src = it->second;
+  VkPipeline pipe = GetPresentPipeline(t.format);
+  if (!pipe) return;
+  VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  dai.descriptorPool = desc_pool_;
+  dai.descriptorSetCount = 1;
+  dai.pSetLayouts = &set_layout_sprite_;
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) {
+    Flush();
+    if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) return;
+  }
+  BeginCmd();
+  EndRendering();
+  Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  VkDescriptorImageInfo ii{sampler_, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii, nullptr, nullptr};
+  vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+
+  // The target isn't ours: borrow it as an Image for the layout transitions.
+  Image dst;
+  dst.image = t.image;
+  dst.layout = t.written_before ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                : VK_IMAGE_LAYOUT_UNDEFINED;
+  Transition(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
+  ca.imageView = t.view;
+  ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfoKHR ri{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
+  ri.renderArea = {{0, 0}, {t.width, t.height}};
+  ri.layerCount = 1;
+  ri.colorAttachmentCount = 1;
+  ri.pColorAttachments = &ca;
+  cmd_begin_rendering_(cmd_, &ri);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_sprite_, 0, 1, &set, 0,
+                          nullptr);
+  VkViewport vp{0.0f, 0.0f, float(t.width), float(t.height), 0.0f, 1.0f};
+  vkCmdSetViewport(cmd_, 0, 1, &vp);
+  VkRect2D sc{{0, 0}, {t.width, t.height}};
+  vkCmdSetScissor(cmd_, 0, 1, &sc);
+  vkCmdDraw(cmd_, 3, 1, 0, 0);
+  cmd_end_rendering_(cmd_);
+  Transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+void VulkanRenderer::EndFrame(const PresentTarget* target) {
   ++frame_;
   const bool dump = dump_every_ > 0 && dumps_written_ < kMaxDumps && front_address_ &&
                     (frame_ % uint64_t(dump_every_)) == 0;
+  if (target) RecordPresent(*target);
   if (cmd_open_) Submit(dump);
 }
 
 }  // namespace
 
+bool PresentMode() {
+  static const bool on = EnvInt("REPIGGLE2_NATIVE_PRESENT", 0) != 0;
+  return on;
+}
+
 Renderer* Renderer::Get() {
   static Renderer* instance = [] () -> Renderer* {
+    ExternalDevice ext;
+    const bool external = PresentMode();
+    if (external && !GetSdkDevice(&ext)) {
+      Log("native renderer disabled: present mode needs the SDK's Vulkan presenter");
+      return nullptr;
+    }
     auto* r = new VulkanRenderer();
-    if (!r->Init()) {
+    if (!r->Init(external ? &ext : nullptr)) {
       Log("native renderer disabled: Vulkan setup failed");
       return nullptr;
     }

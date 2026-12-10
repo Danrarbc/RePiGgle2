@@ -27,8 +27,10 @@ Set as environment variables when starting the game:
 |---|---|
 | `REPIGGLE2_KEYBOARD_AS_PAD2=1` | The keyboard becomes controller 2 (player 2 is named "Player 2"), so Duel works with one physical controller. Keys: WASD/arrows move and aim, Space/Enter = A, Backspace/Tab = B, E/Q = X, F = Y, Esc = Start, Shift = left trigger. The mouse stays on controller 1. |
 | `REPIGGLE2_INPUT_TRACE=1` | Prints `[RP2-INPUT]` lines about controller polling, player profiles and sign-in checks. |
+| `REPIGGLE2_NATIVE_PRESENT=1` | Native-renderer builds only: the window shows the native renderer's frames, and the SDK skips its own GPU work (forces the SDK's adaptive frameskip setting on). The graphics API must be Vulkan. |
 | `REPIGGLE2_NATIVE_DUMP_EVERY=N` | Native-renderer builds only: write the native renderer's frame as `repiggle2_native-fNNNNNN.ppm` every N frames (default 600, 0 = off, at most 40 files per run). |
 | `REPIGGLE2_NATIVE_HALF_PIXEL=0` | Native-renderer builds only: turn off the half-pixel shift. |
+| `REPIGGLE2_NATIVE_NO_BC=1` | Native-renderer builds only: decode DXT5 textures on the CPU even where the GPU could use them directly (present mode always decodes). |
 | `REPIGGLE2_NATIVE_DXT_SWAP=1` or `2` | Native-renderer builds only: byteswap DXT5 texture data in 16-bit or 32-bit units, in case colours come out scrambled. |
 | `REPIGGLE2_SHADOW_DETAIL_EVERY=N` | Shadow-hook builds only: log every Direct3D call for one frame every N frames (default 1800, 0 = off). |
 
