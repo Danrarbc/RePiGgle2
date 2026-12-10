@@ -45,7 +45,9 @@ Code: `peggle2/src/repiggle2/native/`, built with `-DREPIGGLE2_NATIVE=ON`.
 - 3 hand-written pixel shaders (textured, colour, video) and 2 vertex shaders, chosen by ucode size; vertices byteswapped from guest memory.
 - Render targets keyed by guest surface, resolve destinations by texture address; Resolve is a GPU copy.
 
-**2a, mirror mode (current).** The SDK GPU path still renders and presents the game. The native renderer draws the same frames offscreen in its own Vulkan device and writes some as PPM files, to compare against the game.
+**2a, mirror mode.** The SDK GPU path still renders and presents the game. The native renderer draws the same frames offscreen in its own Vulkan device and writes some as PPM files, to compare against the game.
+
+**2a status: done.** On an RX 6600 XT (RADV), the dumped frames match the game for the intro videos, menus, world map, a full level with Extreme Fever, the victory screen and a cutscene. DXT5 atlases are right with no byteswap. Video quads arrive in screen-space pixels (-0.5 .. 1279.5).
 
 **2b, cut-over.** The native renderer presents to the window; the SDK's command processor stops receiving work (its fences and interrupts faked, or a minimal command processor kept as a fallback).
 
