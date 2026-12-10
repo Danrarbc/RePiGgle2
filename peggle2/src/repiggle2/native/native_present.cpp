@@ -19,6 +19,14 @@
 
 #include "generated/default/peggle2_init.h"
 
+// The SDK's UI library (presenter included) is compiled with this defined,
+// and it adds members to the presenter classes, but the SDK doesn't pass it on
+// to games. Without it, VulkanPresenter's layout here wouldn't match the
+// library's (the first present-mode run crashed reading the device pointer).
+#ifndef REX_HAS_FIDELITYFX_SDK
+#define REX_HAS_FIDELITYFX_SDK 1
+#endif
+
 // SDK headers before native_renderer.h: the SDK's Vulkan header setup
 // (VK_NO_PROTOTYPES, beta extensions) has to come first.
 #include <rex/cvar.h>
@@ -29,6 +37,7 @@
 #include <rex/ui/vulkan/device.h>
 #include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/presenter.h>
+#include <rex/ui/vulkan/provider.h>
 
 #include "native_renderer.h"
 
@@ -45,12 +54,17 @@ void Log(const char* msg) {
   std::fflush(stdout);
 }
 
-rex::ui::vulkan::VulkanPresenter* SdkPresenter() {
+rex::system::IGraphicsSystem* VulkanGraphicsSystem() {
   auto* rt = rex::Runtime::instance();
   if (!rt) return nullptr;
   auto* gs = rt->graphics_system();
   if (!gs || gs->name() != "Vulkan") return nullptr;
-  return static_cast<rex::ui::vulkan::VulkanPresenter*>(gs->presenter());
+  return gs;
+}
+
+rex::ui::vulkan::VulkanPresenter* SdkPresenter() {
+  auto* gs = VulkanGraphicsSystem();
+  return gs ? static_cast<rex::ui::vulkan::VulkanPresenter*>(gs->presenter()) : nullptr;
 }
 
 }  // namespace
@@ -61,8 +75,21 @@ bool GetSdkDevice(ExternalDevice* out) {
     Log("present mode: no Vulkan presenter (is the graphics API set to Vulkan?)");
     return false;
   }
-  const rex::ui::vulkan::VulkanDevice* dev = presenter->vulkan_device();
-  if (!dev) return false;
+  // The device comes from the provider (whose header has no build-dependent
+  // members). The presenter must report the same one; if it doesn't, the
+  // presenter's layout here doesn't match the SDK library's, and present mode
+  // would crash, so refuse instead.
+  auto* provider =
+      static_cast<rex::ui::vulkan::VulkanProvider*>(VulkanGraphicsSystem()->provider());
+  const rex::ui::vulkan::VulkanDevice* dev = provider ? provider->vulkan_device() : nullptr;
+  if (!dev) {
+    Log("present mode: no Vulkan device from the SDK's graphics provider");
+    return false;
+  }
+  if (presenter->vulkan_device() != dev) {
+    Log("present mode: the SDK presenter's layout doesn't match these headers; refusing");
+    return false;
+  }
   if (!dev->properties().dynamicRendering) {
     Log("present mode: the SDK's Vulkan device doesn't have dynamic rendering enabled");
     return false;
