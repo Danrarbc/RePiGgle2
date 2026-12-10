@@ -1,6 +1,6 @@
 # Phase 1 findings: what the game asks Direct3D for
 
-Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. The logged session is 150 s (8,899 frames) of Duel, Trials and several Masters, with intro videos. Earlier sessions that day were overwritten, a bug now fixed: logs are kept per run. The earlier scoping run (995 s; menus, levels, Extreme Fever) gives the same picture; see [SCOPING.md](SCOPING.md).
+Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. The first logged session is 150 s (8,899 frames) of Duel, Trials and several Masters, with intro videos. Earlier sessions that day were overwritten, a bug now fixed: logs are kept per run. The earlier scoping run (995 s; menus, levels, Extreme Fever) gives the same picture; see [SCOPING.md](SCOPING.md).
 
 ## The whole renderer, as the game uses it
 
@@ -82,13 +82,33 @@ Since BeginVertices flushes this state, a native renderer can read it all from t
 
 **For a native renderer:** each surface becomes an image, and each resolve records "this surface's contents belong to this texture". The board and the frame are then sampled straight from the images they were drawn into, with no copy. Present shows the front-buffer texture's image. Resolve only needs a real copy if the game ever resolves one surface into two different textures; the next log will show whether that happens.
 
+## Surfaces and resolves, measured
+
+From a 300 s session (17,839 frames: menus, a level, a video) with the decoded hooks.
+
+**Surfaces.** All colour surfaces are 32-bit (format 0), with no MSAA. Each colour surface comes with a depth surface placed after it in EDRAM.
+
+| Padded size | Pitch (`+24`) | Used as | Resolved into |
+|---|---|---|---|
+| 1280×736 | 1280 | The frame (one surface, `40E2CFA0`) | Two 1280×720 `k_8_8_8_8` front-buffer textures, alternately (double buffering) |
+| 896×736 | 960 | The board (a new surface per level or screen) | An 810×720 `k_8_8_8_8` texture |
+| 160×128 | 160 | Five created at start-up, with a 140×128 viewport | Never resolved in this session |
+
+- **Size field:** `+36` holds the padded size: bits 3–15 are height − 1 (`0x16F8 >> 3` = 735), and bits 16–31 are the row size in bytes − 4. The real drawn size comes from the viewport and the destination texture (810×720, 1280×720).
+- **Board textures share memory.** They're separate texture objects, but all point at the same guest memory (`F60D4000`).
+- **Pairings aren't one-to-one.** The same surface was resolved into two different texture objects at different times, and two different surfaces were resolved into the same texture object. So a native renderer can't treat "surface X is texture Y" as fixed.
+
+**What that means for Phase 2:**
+
+- **Key images by texture memory address,** not by surface or texture object. Resolve is then "copy the current render target into the image for that address": a GPU-side copy of at most 810×720 plus 1280×720 per frame.
+- **Frame resolve can be skipped.** Present can show the frame target directly instead of copying it into the front-buffer texture first. That saves one 3.7 MB copy per frame, which matters on the Pi.
+- **The 160×128 targets** never reach the screen in the sessions logged so far. Handle them through the same general path, and look again if they ever appear.
+
 ## What's still open
 
-1. Run the updated shadow build: it logs each surface's header (to find the size field) and every surface → texture resolve pair.
-2. Identify the 140×128 target.
-3. Log texture releases, to measure how many atlases are resident at once.
-4. Confirm whether untextured draws use a white texture or a different shader path.
-5. Check the atlas byte order (endian field 0) against a known texel.
+1. Log texture releases, to measure how many atlases are resident at once. This can go into the Phase 2 bring-up build.
+2. Confirm whether untextured draws use a white texture or a different shader path.
+3. Check the atlas byte order (endian field 0) against a known texel.
 
 ## Consequence for Phase 2
 
