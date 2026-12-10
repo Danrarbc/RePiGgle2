@@ -5633,6 +5633,30 @@ static std::thread g_cadence_reporter([] {
     const bool has_pm = rex::ui::Presenter::GetActiveProfilingHudMetrics(pm);
     int fps_idx = g_target_fps_index.load(std::memory_order_relaxed);
     float speed = (guest_fps_val > 0) ? ((float)guest_fps_val / 60.0f) : 1.00f;
+
+    // Print only the first report and seconds where something looks wrong, or every
+    // second with PEGGLE_CADENCE=1. A ~400-character line every second keeps a
+    // terminal emulator busy re-wrapping it for as long as the game runs.
+    static const bool s_cadence_verbose = IsEnvFlagEnabled("PEGGLE_CADENCE");
+    static bool s_cadence_first = true;
+    static uint64_t s_last_early_returns = 0;
+    static uint64_t s_last_fence_timeouts = 0;
+    const bool new_gpu_errors = cp.issue_swap_early_returns != s_last_early_returns ||
+                                cp.fence_timeout_count != s_last_fence_timeouts ||
+                                cp.device_lost;
+    s_last_early_returns = cp.issue_swap_early_returns;
+    s_last_fence_timeouts = cp.fence_timeout_count;
+    // 40 Hz mode skips every third swap's present on purpose.
+    const uint32_t expected_gpuswap_hz =
+        (kFpsPresets[fps_idx].hz == 40) ? vdswap_hz * 2 / 3 : vdswap_hz;
+    const bool cadence_abnormal =
+        (guest_fps_val > 0 && std::fabs(speed - 1.0f) > 0.02f) ||
+        hft.over33 > 0 || gft.over20 > 0 ||
+        gpuswap_hz + 2 < expected_gpuswap_hz ||
+        new_gpu_errors;
+    if (!s_cadence_verbose && !s_cadence_first && !cadence_abnormal) continue;
+    s_cadence_first = false;
+
     printf("[Framerate Mode: %s | API=%s | Filter=%s | RT=%s] CADENCE 1s: Rates: Hook=%u VdSwap=%u GpuSwap=%u VBlank=%u Present=%u Build=%s | "
            "Gpu(Draws=%u Res=%u Early=%llu Tmo=%llu Lost=%d) | "
            "Rendered=%u Sim=%u (%.2fx speed) | "
