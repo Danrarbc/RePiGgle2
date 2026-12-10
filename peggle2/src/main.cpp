@@ -20,6 +20,8 @@
 #include <immintrin.h>
 #endif
 #include <mutex>
+#include <map>
+#include <cstdarg>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -6026,11 +6028,18 @@ extern "C" REX_FUNC(sub_821A7398) {
   }
 }
 
+static bool InputTrace();
+static void InputTraceChange(const char* what, uint32_t key, uint64_t value, uint32_t lr);
+
 DECLARE_REX_FUNC(sub_8245F948);
 extern "C" REX_FUNC(sub_8245F948) {
   REX_FUNC_PROLOGUE();
   uint32_t mgr = ctx.r3.u32;
   uint32_t r4 = ctx.r4.u32;
+  if (InputTrace() && mgr >= 0x40000000u && mgr < 0x7FFF0000u) {
+    // Gamepad object: +4 is its user index (-1 = unassigned, not polled).
+    InputTraceChange("GamepadObject user_index", mgr, REX_LOAD_U32(mgr + 4), uint32_t(ctx.lr));
+  }
   __imp__sub_8245F948(ctx, base);
   if (mgr >= 0x40000000u && mgr < 0x7FFF0000u) {
     uint16_t btns = REX_LOAD_U16(mgr + 556);
@@ -6160,6 +6169,66 @@ static bool KeyboardAsPad2() {
   return on;
 }
 
+static bool EnvFlag(const char* name) {
+  const char* e = std::getenv(name);
+  return e && e[0] && e[0] != '0';
+}
+
+// RePiGgle2 diagnostics: REPIGGLE2_INPUT_TRACE=1 prints, whenever it changes,
+// what each controller index returns, which gamepad objects exist, and the
+// sign-in checks. REPIGGLE2_PAD2_SIGNIN=1 (with the keyboard as controller 2)
+// also reports user index 1 as signed in locally.
+static bool InputTrace() {
+  static const bool on = EnvFlag("REPIGGLE2_INPUT_TRACE");
+  return on;
+}
+static bool Pad2Signin() {
+  static const bool on = KeyboardAsPad2() && EnvFlag("REPIGGLE2_PAD2_SIGNIN");
+  return on;
+}
+static void InputTraceLine(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  std::printf("[RP2-INPUT] ");
+  std::vprintf(fmt, ap);
+  std::printf("\n");
+  std::fflush(stdout);
+  va_end(ap);
+}
+// Prints when the (key -> value) result changes.
+static void InputTraceChange(const char* what, uint32_t key, uint64_t value, uint32_t lr) {
+  static std::mutex mu;
+  static std::map<std::pair<std::string, uint32_t>, uint64_t> last;
+  std::lock_guard<std::mutex> lk(mu);
+  auto k = std::make_pair(std::string(what), key);
+  auto it = last.find(k);
+  if (it != last.end() && it->second == value) return;
+  last[k] = value;
+  InputTraceLine("%s key=%u -> %llX (lr=%08X)", what, key, (unsigned long long)value, lr);
+}
+
+// XamUserGetSigninState wrapper (r3 = user index).
+DECLARE_REX_FUNC(sub_82317EC8);
+extern "C" REX_FUNC(sub_82317EC8) {
+  const uint32_t user = ctx.r3.u32;
+  const uint32_t lr = uint32_t(ctx.lr);
+  __imp__sub_82317EC8(ctx, base);
+  if (Pad2Signin() && user == 1) ctx.r3.u64 = 1;  // eXUserSigninState_SignedInLocally
+  if (InputTrace()) InputTraceChange("GetSigninState", user, ctx.r3.u32, lr);
+}
+
+// Sign-in helper (r3 = user index, 255 = any).
+DECLARE_REX_FUNC(sub_82317ED0);
+extern "C" REX_FUNC(sub_82317ED0) {
+  const uint32_t user = ctx.r3.u32, r4 = ctx.r4.u32, r5 = ctx.r5.u32;
+  const uint32_t lr = uint32_t(ctx.lr);
+  __imp__sub_82317ED0(ctx, base);
+  if (InputTrace()) {
+    InputTraceChange("SigninHelper_82317ED0", user, (uint64_t(r4) << 32) | ctx.r3.u32, lr);
+    (void)r5;
+  }
+}
+
 #if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
 // Fills an XINPUT_STATE for controller 2 from the keyboard. Same keys as the
 // controller-1 bindings: WASD/arrows = d-pad (A/D also left stick, W/S also
@@ -6232,9 +6301,12 @@ extern "C" REX_FUNC(sub_8260D408) {
     REX_STORE_U16(caps + 16, 0);     // no rumble
     REX_STORE_U16(caps + 18, 0);
     ctx.r3.u64 = 0;
+    if (InputTrace()) InputTraceChange("GetCapabilities(fake)", user_index, 0, uint32_t(ctx.lr));
     return;
   }
+  const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_8260D408(ctx, base);
+  if (InputTrace()) InputTraceChange("GetCapabilities", user_index, ctx.r3.u32, lr);
 }
 #endif
 
@@ -6274,9 +6346,14 @@ extern "C" REX_FUNC(sub_8260D410) {
   if (state_ptr && user_index == 1 && KeyboardAsPad2()) {
     WriteKeyboardPad2(base, state_ptr);
     ctx.r3.u64 = 0;
+    if (InputTrace()) {
+      InputTraceChange("GetState(keyboard pad2) buttons", 1, REX_LOAD_U16(state_ptr + 4),
+                       uint32_t(ctx.lr));
+    }
     return;
   }
 #endif
+  if (InputTrace()) InputTraceChange("GetState", user_index, ctx.r3.u32, uint32_t(ctx.lr));
 
   if (state_ptr && user_index == 0) {
     static uint32_t s_virtual_packet = 1000;
