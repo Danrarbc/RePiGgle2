@@ -31,10 +31,11 @@
 //   dev+12280  blend control word (SRCBLEND bits 0-4, DESTBLEND bits 8-12,
 //              written by 826182F8 / 82618388)
 //   dev+12920  texture object pointer per sampler stage
-//   dev+13068  current vertex shader object
-//   dev+13072  current pixel shader object
-// Vertex shader object: ucode at *(vs+24) + *(vs + *(vs+64) + 40), size in
-// bytes at *(vs + *(vs+64) + 44) (from the IM_LOAD in 8262B248).
+//   dev+13068  current pixel shader object
+//   dev+13072  current vertex shader object
+// Shader object: ucode at *(s+24) + *(s + *(s+64) + 40), size in bytes at
+// *(s + *(s+64) + 44) (from the IM_LOAD in 8262B248). (Phase 1 logs before
+// 2026-12-10 had the two labels swapped.)
 // Texture object: Xenos fetch constant dwords 0..5 at tex+28..tex+48 (copied
 // into the fetch slot by SetTexture 8261D0A0).
 
@@ -204,23 +205,23 @@ std::string DescribeTexture(uint8_t* base, uint32_t tex) {
              d[5]);
 }
 
+void NoteShader(uint8_t* base, const char* kind, uint32_t s) {
+  if (!PlausibleGuest(s) || !Note(kind, Fmt("%08X", s))) return;
+  uint32_t bind = s + LD32(s + 64);
+  uint32_t ucode = LD32(s + 24) + LD32(bind + 40);
+  uint32_t bytes = LD32(bind + 44);
+  std::string extra;
+  if (bytes > 0 && bytes < 0x10000) {
+    extra = Fmt(" ucode=%08X bytes=%u hash=%016" PRIx64 " first=%08X,%08X,%08X,%08X", ucode,
+                bytes, HashGuest(base, ucode, bytes), LD32(ucode), LD32(ucode + 4),
+                LD32(ucode + 8), LD32(ucode + 12));
+  }
+  Out("NEW %s obj=%08X%s", kind, s, extra.c_str());
+}
+
 void NoteShaders(uint8_t* base, uint32_t vs, uint32_t ps) {
-  if (PlausibleGuest(vs) && Note("vs", Fmt("%08X", vs))) {
-    uint32_t bind = vs + LD32(vs + 64);
-    uint32_t ucode = LD32(vs + 24) + LD32(bind + 40);
-    uint32_t bytes = LD32(bind + 44);
-    std::string extra;
-    if (bytes > 0 && bytes < 0x10000) {
-      extra = Fmt(" ucode=%08X bytes=%u hash=%016" PRIx64 " first=%08X,%08X,%08X,%08X", ucode,
-                  bytes, HashGuest(base, ucode, bytes), LD32(ucode), LD32(ucode + 4),
-                  LD32(ucode + 8), LD32(ucode + 12));
-    }
-    Out("NEW vs obj=%08X%s", vs, extra.c_str());
-  }
-  if (PlausibleGuest(ps) && Note("ps", Fmt("%08X", ps))) {
-    Out("NEW ps obj=%08X hdrhash=%016" PRIx64 " w0..3=%08X,%08X,%08X,%08X", ps,
-        HashGuest(base, ps, 1024), LD32(ps), LD32(ps + 4), LD32(ps + 8), LD32(ps + 12));
-  }
+  NoteShader(base, "vs", vs);
+  NoteShader(base, "ps", ps);
 }
 
 void FrameTick() {
@@ -271,7 +272,7 @@ extern "C" REX_FUNC(sub_826221A0) {
   __imp__sub_826221A0(ctx, base);
   SHADOW_LOCK();
   Count("BeginVertices");
-  const uint32_t vs = LD32(dev + 13068), ps = LD32(dev + 13072);
+  const uint32_t vs = LD32(dev + 13072), ps = LD32(dev + 13068);
   const uint32_t blend = LD32(dev + 12280);
   uint32_t tex[4];
   for (int i = 0; i < 4; ++i) tex[i] = LD32(dev + 12920 + 4 * i);

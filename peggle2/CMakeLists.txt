@@ -44,6 +44,39 @@ if(REPIGGLE2_SHADOW_HOOKS)
     list(APPEND PEGGLE2_SOURCES src/repiggle2/shadow_hooks.cpp)
 endif()
 
+# RePiGgle2 Phase 2: the native Vulkan renderer. For now it runs in "mirror"
+# mode: the SDK GPU path still renders the game, and the native renderer draws
+# the same frames offscreen for comparison. See src/repiggle2/native/.
+option(REPIGGLE2_NATIVE "Build the RePiGgle2 native renderer (mirror mode)" OFF)
+if(REPIGGLE2_NATIVE)
+    if(REPIGGLE2_SHADOW_HOOKS)
+        message(FATAL_ERROR "REPIGGLE2_NATIVE and REPIGGLE2_SHADOW_HOOKS hook the same "
+                            "functions; turn one of them off")
+    endif()
+    find_package(Vulkan REQUIRED)
+    find_program(REPIGGLE2_GLSLANG NAMES glslangValidator glslang REQUIRED)
+    set(REPIGGLE2_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/repiggle2/native/shaders")
+    set(REPIGGLE2_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/repiggle2_shaders")
+    file(MAKE_DIRECTORY "${REPIGGLE2_SHADER_OUT}")
+    set(REPIGGLE2_SHADER_HEADERS)
+    foreach(shader sprite.vert sprite_tex.frag sprite_color.frag video.vert video.frag)
+        string(REPLACE "." "_" shader_id "${shader}")
+        set(header "${REPIGGLE2_SHADER_OUT}/${shader_id}.h")
+        add_custom_command(
+            OUTPUT "${header}"
+            COMMAND "${REPIGGLE2_GLSLANG}" -V --target-env vulkan1.1
+                    --vn "spv_${shader_id}" -o "${header}" "${REPIGGLE2_SHADER_DIR}/${shader}"
+            DEPENDS "${REPIGGLE2_SHADER_DIR}/${shader}" "${REPIGGLE2_SHADER_DIR}/push.glsl"
+            COMMENT "Compiling RePiGgle2 shader ${shader}"
+            VERBATIM)
+        list(APPEND REPIGGLE2_SHADER_HEADERS "${header}")
+    endforeach()
+    list(APPEND PEGGLE2_SOURCES
+        src/repiggle2/native/native_renderer.cpp
+        src/repiggle2/native/native_hooks.cpp
+        ${REPIGGLE2_SHADER_HEADERS})
+endif()
+
 if(APPLE AND IOS)
     if(NOT REXSDK_DIR)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/CMakeLists.txt")
@@ -287,6 +320,10 @@ if(UNIX AND NOT APPLE)
 endif()
 
 target_include_directories(peggle2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+if(REPIGGLE2_NATIVE)
+    target_include_directories(peggle2 PRIVATE "${REPIGGLE2_SHADER_OUT}")
+    target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan)
+endif()
 execute_process(
     COMMAND "${CMAKE_COMMAND}"
         "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/.."

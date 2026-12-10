@@ -30,7 +30,7 @@ Built behind a CMake option (`REPIGGLE2_SHADOW_HOOKS`), off by default. Code: `p
 Found so far, from reading the recompiled code:
 
 - **Draws are DrawPrimitiveUP-style.** The engine's wrapper `824A3EB0(this, primType, primCount, vertices, stride, …)` calls BeginVertices(device, prim, vertexCount, stride), memcpys the vertices from guest memory into the returned pointer, then calls EndVertices. Engine primitive types are the PC D3D ones (4 list, 5 strip, 6 fan, 3 line strip), mapped to 360 values. So a native renderer gets plain vertex arrays, with no vertex buffers to track.
-- **The device keeps a shadow of the GPU state,** and BeginVertices flushes the dirty parts to PM4. At draw time the state can be read straight from the device: fetch constants at `dev+1152`, VS constants at `dev+1920`, PS constants at `dev+6016`, blend control at `dev+12280`, the texture per stage at `dev+12920`, and the current VS/PS objects at `dev+13068` / `dev+13072`. That means far fewer setters need hooking.
+- **The device keeps a shadow of the GPU state,** and BeginVertices flushes the dirty parts to PM4. At draw time the state can be read straight from the device: fetch constants at `dev+1152`, VS constants at `dev+1920`, PS constants at `dev+6016`, blend control at `dev+12280`, the texture per stage at `dev+12920`, and the current pixel/vertex shader objects at `dev+13068` / `dev+13072`. That means far fewer setters need hooking.
 - `8261AD10` is SetViewport, not a stream setter as the first trace guessed. `826182F8` / `82618388` set SRCBLEND / DESTBLEND.
 
 **Status: done.** Results: [PHASE1-FINDINGS.md](PHASE1-FINDINGS.md). Three small items carry over into Phase 2.
@@ -39,10 +39,15 @@ Done when: a full session's log explains every per-frame call (vertex format, sh
 
 ## Phase 2: native backend on x86-64
 
-- Vulkan 1.1-level backend, no bindless, no descriptor indexing, no BC textures (so it matches the Pi's V3DV limits from the start).
-- 8 hand-written GLSL shaders keyed by ucode hash; 3 vertex layouts with big-endian decode.
-- 2 offscreen render targets (1280×720 and 816×720) plus the swapchain.
-- The game's draws go to the native backend; the SDK GPU plugin is not loaded.
+Code: `peggle2/src/repiggle2/native/`, built with `-DREPIGGLE2_NATIVE=ON`.
+
+- Vulkan 1.1-level backend plus dynamic rendering: no bindless, no descriptor indexing, 160 bytes of push constants, so it fits the Pi's V3DV limits from the start. BC3 textures are used on desktop only; Phase 3 replaces them with ETC2.
+- 3 hand-written pixel shaders (textured, colour, video) and 2 vertex shaders, chosen by ucode size; vertices byteswapped from guest memory.
+- Render targets keyed by guest surface, resolve destinations by texture address; Resolve is a GPU copy.
+
+**2a, mirror mode (current).** The SDK GPU path still renders and presents the game. The native renderer draws the same frames offscreen in its own Vulkan device and writes some as PPM files, to compare against the game.
+
+**2b, cut-over.** The native renderer presents to the window; the SDK's command processor stops receiving work (its fences and interrupts faked, or a minimal command processor kept as a fallback).
 
 Done when: menus, a level, Fever and a video look right and run at 60 on x86-64.
 

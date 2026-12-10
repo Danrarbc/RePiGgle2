@@ -6,16 +6,19 @@ Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. T
 
 **Draws.** Every draw goes through BeginVertices / EndVertices (`826221A0` / `82622190`) with vertices copied from guest memory. There are no vertex or index buffers to track.
 
-| Vertex shader object | Pixel shader object | Primitive | Stride | Used by |
+| Pixel shader object | Vertex shader object | Primitive | Stride | Used by |
 |---|---|---|---|---|
 | `400AB530` (ucode 60 bytes) | `400AB060` | triangle list, occasionally a strip | 32 | Almost everything: sprites, text, the board |
-| `400AB690` (ucode 36 bytes) | `400AB060` | triangle list | 32 | Rare |
+| `400AB690` (ucode 36 bytes) | `400AB060` | triangle list | 32 | Untextured geometry (rare) |
 | `40F2F1E0` (ucode 120 bytes) | `40F2F540` | triangle strip, 4 vertices | 20 | Video (YUV planes on stages 0–2) |
 
-- **Vertex layout, stride 32:** float4 position, two packed colours (ubyte4), float2 UV. The first logged vertex is position (-0.5, -0.5, 0.5, 1), colour FFFFFFFF.
+The first Phase 1 logs had the two columns swapped: `dev+13068` is the pixel shader and `dev+13072` the vertex shader, which the shader disassembly confirmed. Object addresses move a little between runs (`400AB510` / `400AB670` / `40F2F380` in a later one); the ucode sizes don't, so the native renderer tells the pixel shaders apart by size.
+
+- **Vertex layout, stride 32:** float4 position, ubyte4 colour (dword 4), an unused dword, float2 UV. The first logged vertex is position (-0.5, -0.5, 0.5, 1), colour FFFFFFFF.
 - **Vertex layout, stride 20 (video):** float3 position, float2 UV.
 - **Transform:** c0–c3 hold a plain 1280×720 orthographic projection: x × 2/1280 − 1, y × −2/720 + 1. The position is otherwise passed straight through.
-- **Pixel shaders:** only two shader objects. The engine one (`400AB060`) samples stage 0 and multiplies by the vertex colour; untextured geometry presumably binds a white texture (to confirm). The video one converts three single-channel planes from YUV to RGB.
+- **Pixel shaders:** three. The textured one samples stage 0 and multiplies by the vertex colour; untextured geometry uses a separate colour-only shader (36 bytes of ucode) rather than a white texture. The video one converts three single-channel planes from YUV to RGB.
+- **Video draws** go through DrawPrimitiveUP (`82622660`), which calls BeginVertices but finishes inline instead of calling EndVertices. That's why BeginVertices counts exceed EndVertices by exactly the number of video draws.
 
 **Blending.** Three blend states, read from the device's blend word (`dev+12280`):
 
