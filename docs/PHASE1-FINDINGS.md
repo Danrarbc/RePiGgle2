@@ -1,0 +1,79 @@
+# Phase 1 findings: what the game asks Direct3D for
+
+Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. The logged session is 150 s (8,899 frames) of Duel, Trials and several Masters, with intro videos. Earlier sessions that day were overwritten, a bug now fixed: logs are kept per run. The earlier scoping run (995 s; menus, levels, Extreme Fever) gives the same picture; see [SCOPING.md](SCOPING.md).
+
+## The whole renderer, as the game uses it
+
+**Draws.** Every draw goes through BeginVertices / EndVertices (`826221A0` / `82622190`) with vertices copied from guest memory. There are no vertex or index buffers to track.
+
+| Vertex shader object | Pixel shader object | Primitive | Stride | Used by |
+|---|---|---|---|---|
+| `400AB530` (ucode 60 bytes) | `400AB060` | triangle list, occasionally a strip | 32 | Almost everything: sprites, text, the board |
+| `400AB690` (ucode 36 bytes) | `400AB060` | triangle list | 32 | Rare |
+| `40F2F1E0` (ucode 120 bytes) | `40F2F540` | triangle strip, 4 vertices | 20 | Video (YUV planes on stages 0–2) |
+
+- **Vertex layout, stride 32:** float4 position, two packed colours (ubyte4), float2 UV. The first logged vertex is position (-0.5, -0.5, 0.5, 1), colour FFFFFFFF.
+- **Vertex layout, stride 20 (video):** float3 position, float2 UV.
+- **Transform:** c0–c3 hold a plain 1280×720 orthographic projection: x × 2/1280 − 1, y × −2/720 + 1. The position is otherwise passed straight through.
+- **Pixel shaders:** only two shader objects. The engine one (`400AB060`) samples stage 0 and multiplies by the vertex colour; untextured geometry presumably binds a white texture (to confirm). The video one converts three single-channel planes from YUV to RGB.
+
+**Blending.** Three blend states, read from the device's blend word (`dev+12280`):
+
+| Word | Source | Destination | Meaning |
+|---|---|---|---|
+| `00010706` | SRCALPHA | INVSRCALPHA | Normal alpha blending (most draws) |
+| `00010106` | SRCALPHA | ONE | Additive (glows, Fever effects) |
+| `00010001` | ONE | ZERO | Opaque |
+
+**Textures.** Every engine texture is bound on stage 0, by `824D11AC`.
+
+| Format | Sizes seen | Tiled | Role |
+|---|---|---|---|
+| `k_DXT4_5` (20) | 4096², 2048×4096, 2048², 1024×2048, 1024², 256×512 | **No (linear)** | Sprite atlases |
+| `k_8_8_8_8` (6) | 810×720 | Yes | The board render target, sampled after a resolve |
+| `k_8` (2) | 1280×720, 640×360 | No | Video Y / U / V planes (stages 0, 1, 2) |
+
+- **The atlases aren't tiled,** so uploading one is a straight copy, plus whatever byte order the endian field needs. No untiling code is needed for them.
+- **Memory:** this session created 40 distinct texture objects, including 9 at 4096² and 6 at 2048×4096. That's about 216 MiB as DXT5/ETC2 if all were resident at once. Objects are created and released on level and screen changes, so the number actually resident at any moment is lower. The next build should log releases so it can be measured.
+
+**Render targets and resolves.**
+
+- **Viewports seen:** 1280×720 (the frame), 810×720 (the board), 140×128 (a small target, still to identify) and the default 65535×65535.
+- **Resolves come from two places:**
+  - `8247982C`: once per frame, the full frame, before present.
+  - `824A5560`: the board target copied into a texture.
+
+  Arguments are still logged raw. r6 points to a per-target structure (6 distinct values).
+- **Clear** (`8261EE00`): r6 = flags (`0x0F`, plus `0x31` once at boot), r7 = ARGB colour (black or transparent), f1 = Z (1.0). r8 looks like stale data rather than a parameter.
+- **SetRenderTarget family** (`8261AE40` / `8261B4A8` / `8261B1D0`): 83 distinct argument sets, still logged raw. Needs decoding before Phase 2.
+
+**Render-state setters.** All of them write the device's register shadow and nothing else. Values seen after start-up:
+
+| Function | Values | Role (inferred) |
+|---|---|---|
+| `826182F8` | 1, 6 | SRCBLEND |
+| `82618388` | 0, 1, 7 | DESTBLEND |
+| `82618868`, `826188A8` | 0, 1 | Probably alpha-blend / alpha-test enables |
+| `82618140` | 0, 6 | Probably the cull mode or the comparison function |
+| `826181D8` | 0, 1 | Probably the Z enable |
+| `82618660` | 4, 7 | Probably the colour write mask or a comparison function |
+| `826199E0`, `82619B88` | 0–25 | Called with every stage index at start-up, then from the video player; sampler state per stage |
+
+Since BeginVertices flushes this state, a native renderer can read it all from the device at draw time. Only the values above need supporting.
+
+## What's still open
+
+1. Decode the SetRenderTarget and Resolve arguments: which surface, which destination texture, and the rectangle.
+2. Identify the 140×128 target.
+3. Log texture releases, to measure how many atlases are resident at once.
+4. Confirm whether untextured draws use a white texture or a different shader path.
+5. Check the atlas byte order (endian field 0) against a known texel.
+
+## Consequence for Phase 2
+
+The SDK has no "null" GPU backend. Replacing only the drawing would leave the Direct3D library writing PM4 commands to a ring that nothing consumes, and waiting on GPU fences. That's the 5-billion-call spin-wait `8261D378` in the scoping trace. There are two ways round it:
+
+- **Take over the Direct3D entry points completely.** BeginVertices/EndVertices, Clear, Resolve, SetRenderTarget and Present would never call the original, so no PM4 is written. The fence waits (`82623150`, reached from present) would also be hooked to return at once. No GPU emulation at all, so this is the most memory and CPU saved. The risk is a missed entry point, which would hang.
+- **Keep the Direct3D library intact, with a minimal command processor** that only consumes the ring: advance the read pointer, perform fence and memory writes, raise the swap interrupt, and ignore draws. Safer to bring up, but it keeps some per-command CPU cost.
+
+Recommendation: start with the takeover, since the shadow logs show a small, closed set of entry points. Keep the minimal command processor as the fallback if a hang can't be traced.

@@ -11,11 +11,13 @@
 // Only built with -DREPIGGLE2_SHADOW_HOOKS=ON.
 //
 // Output, in the working directory:
-//   repiggle2_shadow.log          NEW lines the first time a distinct value
-//                                 appears, plus every call during detail
-//                                 frames (one frame every 30 s by default).
-//   repiggle2_shadow_summary.txt  Counts per hook and per distinct value,
-//                                 rewritten every 30 s.
+//   repiggle2_shadow-<time>.log          NEW lines the first time a distinct
+//                                        value appears, plus every call during
+//                                        detail frames (one frame every 30 s by
+//                                        default).
+//   repiggle2_shadow_summary-<time>.txt  Counts per hook and per distinct
+//                                        value, rewritten every 30 s.
+// <time> is the launch time (YYYYMMDD-HHMMSS), so each run keeps its own pair.
 //
 // Environment:
 //   REPIGGLE2_SHADOW_DETAIL_EVERY  Frames between detail frames (default 1800,
@@ -46,6 +48,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
@@ -61,6 +64,7 @@ uint64_t g_detail_every = 1800;
 bool g_detail = false;
 std::chrono::steady_clock::time_point g_start;
 std::chrono::steady_clock::time_point g_last_summary;
+std::string g_log_name, g_summary_name;
 
 // Counts per hook, and per distinct value ("kind|key" -> count).
 std::map<std::string, uint64_t> g_hook_counts;
@@ -89,7 +93,14 @@ void EnsureOpen() {
   if (const char* e = std::getenv("REPIGGLE2_SHADOW_DETAIL_EVERY")) {
     g_detail_every = std::strtoull(e, nullptr, 10);
   }
-  g_log = std::fopen("repiggle2_shadow.log", "w");
+  {
+    std::time_t t = std::time(nullptr);
+    char stamp[32] = "unknown";
+    if (std::tm* tm = std::localtime(&t)) std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", tm);
+    g_log_name = std::string("repiggle2_shadow-") + stamp + ".log";
+    g_summary_name = std::string("repiggle2_shadow_summary-") + stamp + ".txt";
+  }
+  g_log = std::fopen(g_log_name.c_str(), "w");
   if (g_log) {
     std::setvbuf(g_log, nullptr, _IOFBF, 1 << 20);
     std::fprintf(g_log, "# RePiGgle2 shadow hooks. detail_every=%" PRIu64 "\n", g_detail_every);
@@ -122,7 +133,7 @@ std::string Fmt(const char* fmt, ...) {
 }
 
 void WriteSummary() {
-  FILE* f = std::fopen("repiggle2_shadow_summary.txt", "w");
+  FILE* f = std::fopen(g_summary_name.c_str(), "w");
   if (!f) return;
   std::fprintf(f, "elapsed_ms %.0f frames %" PRIu64 "\n\n[hooks]\n", Ms(), g_frame);
   for (auto& [name, n] : g_hook_counts) std::fprintf(f, "%-28s %" PRIu64 "\n", name.c_str(), n);

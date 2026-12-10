@@ -33,6 +33,8 @@ Found so far, from reading the recompiled code:
 - **The device keeps a shadow of the GPU state,** and BeginVertices flushes the dirty parts to PM4. At draw time the state can be read straight from the device: fetch constants at `dev+1152`, VS constants at `dev+1920`, PS constants at `dev+6016`, blend control at `dev+12280`, the texture per stage at `dev+12920`, and the current VS/PS objects at `dev+13068` / `dev+13072`. That means far fewer setters need hooking.
 - `8261AD10` is SetViewport, not a stream setter as the first trace guessed. `826182F8` / `82618388` set SRCBLEND / DESTBLEND.
 
+Results so far: [PHASE1-FINDINGS.md](PHASE1-FINDINGS.md).
+
 Done when: a full session's log explains every per-frame call (vertex format, shader hashes, texture addresses and formats, render targets) with nothing unaccounted for.
 
 ## Phase 2: native backend on x86-64
