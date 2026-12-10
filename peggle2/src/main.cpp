@@ -2817,20 +2817,54 @@ extern "C" REX_FUNC(sub_826199B0) {
 #define VK_F7 0x76
 #define VK_F9 0x78
 #endif
+#ifndef VK_LBUTTON
+#define VK_LBUTTON 0x01
+#define VK_RBUTTON 0x02
+#define VK_MBUTTON 0x04
+#define VK_XBUTTON1 0x05
+#define VK_XBUTTON2 0x06
+#define VK_BACK 0x08
+#define VK_TAB 0x09
+#define VK_SHIFT 0x10
+#define VK_SPACE 0x20
+#define VK_LSHIFT 0xA0
+#endif
 
+// Mouse buttons are tracked under their VK_ codes too, so one table answers
+// both keyboard and mouse queries. The cursor position is kept in window
+// client coordinates (physical pixels), which is what the Windows path gets
+// from GetCursorPos + ScreenToClient.
 class HostKeyTracker final : public rex::ui::WindowInputListener,
                              public rex::ui::WindowListener {
  public:
   void Attach(rex::ui::Window* window) {
     if (!window) return;
     focused_.store(window->HasFocus(), std::memory_order_relaxed);
-    // Highest z-order so the tracker sees keys before ImGui or other listeners
-    // can mark them handled; it never marks them handled itself.
+    StoreSize(window);
+    // Highest z-order so the tracker sees input before ImGui or other listeners
+    // can mark it handled; it never marks anything handled itself.
     window->AddInputListener(this, SIZE_MAX);
     window->AddListener(this);
   }
-  void OnKeyDown(rex::ui::KeyEvent& e) override { Set(e, true); }
-  void OnKeyUp(rex::ui::KeyEvent& e) override { Set(e, false); }
+  void OnKeyDown(rex::ui::KeyEvent& e) override {
+    SetVk(static_cast<int>(e.virtual_key()), true);
+  }
+  void OnKeyUp(rex::ui::KeyEvent& e) override {
+    SetVk(static_cast<int>(e.virtual_key()), false);
+  }
+  void OnMouseDown(rex::ui::MouseEvent& e) override {
+    SetPos(e);
+    SetVk(ButtonVk(e.button()), true);
+  }
+  void OnMouseUp(rex::ui::MouseEvent& e) override {
+    SetPos(e);
+    SetVk(ButtonVk(e.button()), false);
+  }
+  void OnMouseMove(rex::ui::MouseEvent& e) override { SetPos(e); }
+  void OnMouseWheel(rex::ui::MouseEvent& e) override {
+    // Same sign and scale as WM_MOUSEWHEEL: +120 per detent away from the user.
+    wheel_.fetch_add(e.scroll_y(), std::memory_order_relaxed);
+  }
   void OnGotFocus(rex::ui::UISetupEvent&) override {
     focused_.store(true, std::memory_order_relaxed);
   }
@@ -2838,18 +2872,67 @@ class HostKeyTracker final : public rex::ui::WindowInputListener,
     focused_.store(false, std::memory_order_relaxed);
     for (auto& k : down_) k.store(false, std::memory_order_relaxed);
   }
+  void OnResize(rex::ui::UISetupEvent& e) override { StoreSize(e.target()); }
+
   // GetAsyncKeyState bits: 0x8000 = down now, 0x0001 = pressed since the last call.
+  // Consumes the pressed bit; use Down() where only the held state matters, so
+  // the F-key handler still sees its edges.
   uint16_t Poll(int vk) {
     if (vk <= 0 || vk >= 256) return 0;
     uint16_t state = down_[vk].load(std::memory_order_relaxed) ? 0x8000 : 0;
     if (pressed_[vk].exchange(false, std::memory_order_relaxed)) state |= 0x0001;
     return state;
   }
+  bool Down(int vk) const {
+    if (vk <= 0 || vk >= 256) return false;
+    return down_[vk].load(std::memory_order_relaxed);
+  }
   bool focused() const { return focused_.load(std::memory_order_relaxed); }
+  int TakeWheel() { return wheel_.exchange(0, std::memory_order_relaxed); }
+
+  // Cursor position in client pixels, and the client size. False until the
+  // pointer has entered the window at least once.
+  bool GetCursor(int* x, int* y, int* client_w, int* client_h) const {
+    if (!has_pos_.load(std::memory_order_acquire)) return false;
+    const uint64_t packed = pos_.load(std::memory_order_relaxed);
+    *x = static_cast<int32_t>(static_cast<uint32_t>(packed >> 32));
+    *y = static_cast<int32_t>(static_cast<uint32_t>(packed));
+    const uint64_t size = size_.load(std::memory_order_relaxed);
+    *client_w = static_cast<int>(size >> 32);
+    *client_h = static_cast<int>(size & 0xFFFFFFFFu);
+    return true;
+  }
 
  private:
-  void Set(const rex::ui::KeyEvent& e, bool down) {
-    const int vk = static_cast<int>(e.virtual_key());
+  static int ButtonVk(rex::ui::MouseEvent::Button button) {
+    using Button = rex::ui::MouseEvent::Button;
+    switch (button) {
+      case Button::kLeft:
+        return VK_LBUTTON;
+      case Button::kRight:
+        return VK_RBUTTON;
+      case Button::kMiddle:
+        return VK_MBUTTON;
+      case Button::kX1:
+        return VK_XBUTTON1;
+      case Button::kX2:
+        return VK_XBUTTON2;
+      default:
+        return 0;
+    }
+  }
+  void StoreSize(rex::ui::Window* window) {
+    if (!window) return;
+    size_.store((uint64_t(window->GetActualPhysicalWidth()) << 32) |
+                    window->GetActualPhysicalHeight(),
+                std::memory_order_relaxed);
+  }
+  void SetPos(const rex::ui::MouseEvent& e) {
+    // Packed so a reader never sees x from one event and y from another.
+    pos_.store((uint64_t(uint32_t(e.x())) << 32) | uint32_t(e.y()), std::memory_order_relaxed);
+    has_pos_.store(true, std::memory_order_release);
+  }
+  void SetVk(int vk, bool down) {
     if (vk <= 0 || vk >= 256) return;
     if (down && !down_[vk].load(std::memory_order_relaxed)) {
       pressed_[vk].store(true, std::memory_order_relaxed);
@@ -2859,6 +2942,10 @@ class HostKeyTracker final : public rex::ui::WindowInputListener,
   std::atomic<bool> down_[256] = {};
   std::atomic<bool> pressed_[256] = {};
   std::atomic<bool> focused_{false};
+  std::atomic<uint64_t> pos_{0};
+  std::atomic<uint64_t> size_{0};
+  std::atomic<bool> has_pos_{false};
+  std::atomic<int> wheel_{0};
 };
 static HostKeyTracker g_host_keys;
 #endif
@@ -2871,6 +2958,19 @@ static inline uint16_t PeggleKeyState(int vk) {
 #else
   (void)vk;
   return 0;
+#endif
+}
+
+// Held state only. Unlike PeggleKeyState it leaves the pressed-since-last-poll
+// bit alone, so gameplay polling does not eat the F-key handler's edges.
+static inline bool PeggleKeyDown(int vk) {
+#ifdef _WIN32
+  return (GetAsyncKeyState(vk) & 0x8000) != 0;
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+  return g_host_keys.Down(vk);
+#else
+  (void)vk;
+  return false;
 #endif
 }
 
@@ -6168,6 +6268,8 @@ extern "C" REX_FUNC(sub_8260D410) {
           (proc_id == GetCurrentProcessId()) ||
           (app_hwnd && fg && (fg == app_hwnd || GetAncestor(fg, GA_ROOTOWNER) == app_hwnd));
       HWND vp_hwnd = (app_hwnd && IsWindow(app_hwnd)) ? app_hwnd : fg;
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+      bool is_game_active = g_host_keys.focused();
 #else
       bool is_game_active = true;
 #endif
@@ -6191,6 +6293,8 @@ extern "C" REX_FUNC(sub_8260D410) {
       static bool s_manual_aim_override = false;
 #ifdef _WIN32
       static POINT s_last_screen_cursor = {};
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+      static int s_last_client_x = 0, s_last_client_y = 0;
 #endif
       static bool s_has_last_screen_cursor = false;
       struct ButtonHoldLatch {
@@ -6249,11 +6353,20 @@ extern "C" REX_FUNC(sub_8260D410) {
       int16_t mouse_stick_x = 0;
       bool direct_cursor_ok = false;
       int wheel = g_wheel_delta.exchange(0, std::memory_order_relaxed);
+#ifdef PEGGLE_HOST_KEY_TRACKER
+      wheel += g_host_keys.TakeWheel();
+#endif
 
 #ifdef _WIN32
       int swap_mode = g_opt_mouse_swap.load(std::memory_order_relaxed);
       bool swap_active = (swap_mode == kSwapAuto) ? (GetSystemMetrics(SM_SWAPBUTTON) != 0)
                                                   : (swap_mode == kSwapSwapped);
+      int vk_primary = swap_active ? VK_RBUTTON : VK_LBUTTON;
+      int vk_secondary = swap_active ? VK_LBUTTON : VK_RBUTTON;
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+      // No system-wide swap setting to query: X11/Wayland swap buttons before
+      // SDL sees them, so Auto means "as reported".
+      bool swap_active = (g_opt_mouse_swap.load(std::memory_order_relaxed) == kSwapSwapped);
       int vk_primary = swap_active ? VK_RBUTTON : VK_LBUTTON;
       int vk_secondary = swap_active ? VK_LBUTTON : VK_RBUTTON;
 #endif
@@ -6270,8 +6383,8 @@ extern "C" REX_FUNC(sub_8260D410) {
         bool cursor_enabled = (input_style != kInputControllerOnly);
 
         if ((s_prev_menu_open && !menu_open) || s_prev_input_style != input_style) {
-#ifdef _WIN32
-          if (s_prev_menu_open && !menu_open && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) {
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+          if (s_prev_menu_open && !menu_open && PeggleKeyDown(VK_ESCAPE)) {
             s_ignore_esc_until_release = true;
           }
 #endif
@@ -6367,6 +6480,57 @@ extern "C" REX_FUNC(sub_8260D410) {
                            ((GetAsyncKeyState(vk_primary) & 0x8000) != 0);
         raw_secondary_down = !menu_open && cursor_enabled && !s_controller_active &&
                              ((GetAsyncKeyState(vk_secondary) & 0x8000) != 0);
+        primary_pressed = raw_primary_down && !s_prev_primary_down;
+        primary_released = !raw_primary_down && s_prev_primary_down;
+        secondary_pressed = raw_secondary_down && !s_prev_secondary_down;
+        s_prev_primary_down = raw_primary_down;
+        s_prev_secondary_down = raw_secondary_down;
+        g_input_debug_cursor_valid.store(cursor_in_vp && !menu_open, std::memory_order_relaxed);
+        g_input_debug_cursor_nx.store(norm_x, std::memory_order_relaxed);
+        g_input_debug_cursor_ny.store(norm_y, std::memory_order_relaxed);
+        g_input_debug_primary_down.store(raw_primary_down, std::memory_order_relaxed);
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+        // Same as the Windows path, but SDL already reports the cursor in
+        // client pixels, so no screen-to-client conversion.
+        int client_x = 0, client_y = 0, client_wi = 0, client_hi = 0;
+        if (g_host_keys.GetCursor(&client_x, &client_y, &client_wi, &client_hi)) {
+          dx_screen = s_has_last_screen_cursor ? (client_x - s_last_client_x) : 0;
+          dy_screen = s_has_last_screen_cursor ? (client_y - s_last_client_y) : 0;
+          cursor_moved = !s_has_last_screen_cursor || (dx_screen != 0 || dy_screen != 0);
+          had_prev = s_has_last_screen_cursor;
+          s_last_client_x = client_x;
+          s_last_client_y = client_y;
+          s_has_last_screen_cursor = true;
+
+          const bool raw_btn_any = !menu_open && cursor_enabled &&
+                                   (PeggleKeyDown(vk_primary) || PeggleKeyDown(vk_secondary) ||
+                                    (wheel != 0));
+          if ((cursor_moved && !menu_open && cursor_enabled) || raw_btn_any) {
+            s_controller_active = false;
+            s_manual_aim_override = false;
+          }
+
+          if (!menu_open) {
+            float client_w = static_cast<float>(client_wi);
+            float client_h = static_cast<float>(client_hi);
+            bool in_window = (client_x >= 0 && client_x <= client_wi &&
+                              client_y >= 0 && client_y <= client_hi);
+            if (in_window && client_w > 100.0f && client_h > 100.0f) {
+              ViewportRect vp = Compute16x9Viewport(client_w, client_h);
+              float local_x = static_cast<float>(client_x) - vp.x;
+              float local_y = static_cast<float>(client_y) - vp.y;
+              norm_x = (vp.w > 1.0f) ? (local_x / vp.w) : -1.0f;
+              norm_y = (vp.h > 1.0f) ? (local_y / vp.h) : -1.0f;
+              cursor_in_vp = (norm_x >= 0.0f && norm_x <= 1.0f && norm_y >= 0.0f && norm_y <= 1.0f);
+              cur_angle = ComputeBallisticAimAngle(norm_x, norm_y);
+            }
+          }
+        }
+
+        raw_primary_down = !menu_open && cursor_enabled && !s_controller_active &&
+                           PeggleKeyDown(vk_primary);
+        raw_secondary_down = !menu_open && cursor_enabled && !s_controller_active &&
+                             PeggleKeyDown(vk_secondary);
         primary_pressed = raw_primary_down && !s_prev_primary_down;
         primary_released = !raw_primary_down && s_prev_primary_down;
         secondary_pressed = raw_secondary_down && !s_prev_secondary_down;
@@ -6663,9 +6827,9 @@ extern "C" REX_FUNC(sub_8260D410) {
           if (secondary_pressed && in_gameplay) {
             s_secondary_latch.Trigger(0x4000, now_ms);
           }
-#ifdef _WIN32
-          if (GetAsyncKeyState(VK_MBUTTON) & 0x8000) s_mmb_latch.Trigger(0x8000, now_ms);
-          if (in_gameplay && (GetAsyncKeyState(VK_XBUTTON1) & 0x8000)) mouse_buttons |= 0x2000;
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+          if (PeggleKeyDown(VK_MBUTTON)) s_mmb_latch.Trigger(0x8000, now_ms);
+          if (in_gameplay && PeggleKeyDown(VK_XBUTTON1)) mouse_buttons |= 0x2000;
 #endif
         } else {
           g_telemetry_hover_id.store("none", std::memory_order_relaxed);
@@ -6689,42 +6853,42 @@ extern "C" REX_FUNC(sub_8260D410) {
 
         if (!menu_open) {
           uint16_t kb_action_mask = 0;
-#ifdef _WIN32
-          if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000)) {
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
+          if (PeggleKeyDown('A') || PeggleKeyDown(VK_LEFT)) {
             mouse_buttons |= 0x0004;
             mouse_stick_x = -30000;
             s_controller_active = false;
             s_manual_aim_override = true;
             direct_cursor_ok = false;
           }
-          if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) {
+          if (PeggleKeyDown('D') || PeggleKeyDown(VK_RIGHT)) {
             mouse_buttons |= 0x0008;
             mouse_stick_x = 30000;
             s_controller_active = false;
             s_manual_aim_override = true;
             direct_cursor_ok = false;
           }
-          if ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000)) {
+          if (PeggleKeyDown('W') || PeggleKeyDown(VK_UP)) {
             mouse_buttons |= 0x0001;
           }
-          if ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000)) {
+          if (PeggleKeyDown('S') || PeggleKeyDown(VK_DOWN)) {
             mouse_buttons |= 0x0002;
           }
-          const bool esc_down_raw = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+          const bool esc_down_raw = PeggleKeyDown(VK_ESCAPE);
           if (!esc_down_raw) s_ignore_esc_until_release = false;
           const bool esc_active = esc_down_raw && !s_ignore_esc_until_release;
 
-          if ((GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState(VK_RETURN) & 0x8000)) {
+          if (PeggleKeyDown(VK_SPACE) || PeggleKeyDown(VK_RETURN)) {
             mouse_buttons |= 0x1000;
             kb_action_mask |= 0x1000;
           }
-          if ((GetAsyncKeyState('E') & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) {
+          if (PeggleKeyDown('E') || PeggleKeyDown('Q')) {
             mouse_buttons |= 0x4000;
           }
-          if ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) || (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+          if (PeggleKeyDown(VK_LSHIFT) || PeggleKeyDown(VK_SHIFT)) {
             mouse_lt = 255;
           }
-          if (GetAsyncKeyState('F') & 0x8000) {
+          if (PeggleKeyDown('F')) {
             mouse_buttons |= 0x8000;
             kb_action_mask |= 0x8000;
           }
@@ -6738,7 +6902,7 @@ extern "C" REX_FUNC(sub_8260D410) {
             mouse_buttons |= esc_bit;
             kb_action_mask |= esc_bit;
           }
-          if ((GetAsyncKeyState(VK_BACK) & 0x8000) || (GetAsyncKeyState(VK_TAB) & 0x8000)) {
+          if (PeggleKeyDown(VK_BACK) || PeggleKeyDown(VK_TAB)) {
             mouse_buttons |= 0x2000;
             kb_action_mask |= 0x2000;
           }
