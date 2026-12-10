@@ -20803,7 +20803,7 @@ index 7360ed9..68e2e7d 100644
  }  // namespace ui
  }  // namespace rex
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index b94fe9e..f711cec 100644
+index b94fe9e..a0c6b13 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -14,7 +14,9 @@
@@ -21191,6 +21191,20 @@ index b94fe9e..f711cec 100644
  
    // ImGui cleanup (reverse of setup)
    if (achievement_notification_listener_ != 0) {
+@@ -590,6 +778,13 @@ void ReXApp::OnDestroy() {
+   if (runtime_) {
+     runtime_->set_display_window(nullptr);
+     runtime_->set_imgui_drawer(nullptr);
++    // Input drivers (MnK) hold the window and detach from it in their
++    // destructors. When the guest exits on its own the window never got
++    // OnClosing, so destroy them now, before window_.reset() frees the window.
++    // Runtime::Shutdown() calls this again; a second call is a no-op.
++    if (auto* input_system = runtime_->input_system()) {
++      input_system->Shutdown();
++    }
+   }
+   // Window/runtime cleanup
+   if (window_) {
 diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
 index 8197bb4..ed65199 100644
 --- a/src/ui/vulkan/vulkan_device.cpp
