@@ -415,13 +415,89 @@ SHADOW_RAW_QUIET(82611738, "Sampler_82611738", 5)
 // ---------------------------------------------------------------------------
 // Render targets, clears, resolves, present
 
-SHADOW_RAW(8261AE40, "SetRT_8261AE40", 6)
-SHADOW_RAW(8261B4A8, "SetRT_8261B4A8", 6)
-SHADOW_RAW(8261B1D0, "SetRT_8261B1D0", 6)
+// Surface object (360 D3DSurface), from 8261AE40 / 8261ADB0:
+//   +24 RB_SURFACE_INFO (pitch in pixels bits 0-13, MSAA bits 16-17)
+//   +28 RB_COLOR_INFO   (EDRAM base in tiles bits 0-11, colour format 16-19)
+// The size isn't in those registers, so the whole header is dumped once per
+// surface to find it.
+std::string DescribeSurface(uint8_t* base, uint32_t surf) {
+  if (!PlausibleGuest(surf)) return Fmt("surf=%08X", surf);
+  const uint32_t si = LD32(surf + 24), ci = LD32(surf + 28);
+  std::string words;
+  for (uint32_t i = 0; i < 64; i += 4) words += Fmt("%s%08X", i ? "," : "", LD32(surf + i));
+  return Fmt("surf=%08X pitch=%u msaa=%u edram_base=%u fmt=%u hdr=%s", surf, si & 0x3FFF,
+             (si >> 16) & 3, ci & 0xFFF, (ci >> 16) & 0xF, words.c_str());
+}
+
+// SetRenderTarget(dev, index, surface). 8261B4A8 is a tail branch to it.
+// The game calls it from its own wrapper 824A5480, which first resolves the
+// previous render-to-texture target into its texture.
+DECLARE_REX_FUNC(sub_8261AE40);
+extern "C" REX_FUNC(sub_8261AE40) {
+  {
+    SHADOW_LOCK();
+    Count("SetRenderTarget");
+    const uint32_t index = ctx.r4.u32, surf = ctx.r5.u32;
+    if (surf && Note("rt_surface", Fmt("%08X", surf))) {
+      Out("NEW rt_surface index=%u lr=%08X %s", index, uint32_t(ctx.lr),
+          DescribeSurface(base, surf).c_str());
+    } else if (g_detail) {
+      Out("SetRenderTarget index=%u surf=%08X", index, surf);
+    }
+  }
+  __imp__sub_8261AE40(ctx, base);
+}
+
+// SetDepthStencilSurface(dev, surface).
+DECLARE_REX_FUNC(sub_8261B1D0);
+extern "C" REX_FUNC(sub_8261B1D0) {
+  {
+    SHADOW_LOCK();
+    Count("SetDepthStencilSurface");
+    const uint32_t surf = ctx.r4.u32;
+    if (surf && Note("depth_surface", Fmt("%08X", surf))) {
+      Out("NEW depth_surface lr=%08X %s", uint32_t(ctx.lr), DescribeSurface(base, surf).c_str());
+    } else if (g_detail) {
+      Out("SetDepthStencilSurface surf=%08X", surf);
+    }
+  }
+  __imp__sub_8261B1D0(ctx, base);
+}
+
 // Clear(dev, count, rects, flags, color, [f1]=z, stencil...).
 SHADOW_RAW(8261EE00, "Clear", 8)
-// Resolve.
-SHADOW_RAW(82622140, "Resolve_82622140", 8)
+
+// Resolve(dev, flags, srcRect, destTexture, destPoint, destLevel,
+//         destSliceOrFace, clearColor, [f1]=clearZ, stack: stencil, params).
+// Called from 8247982C (frame target -> front buffer, before Swap) and
+// 824A5560 (render-to-texture target -> its texture, when switching away).
+DECLARE_REX_FUNC(sub_82622140);
+extern "C" REX_FUNC(sub_82622140) {
+  {
+    SHADOW_LOCK();
+    Count("Resolve");
+    const uint32_t dev = ctx.r3.u32, flags = ctx.r4.u32, rect = ctx.r5.u32;
+    const uint32_t dest = ctx.r6.u32, point = ctx.r7.u32;
+    const uint32_t surf = LD32(dev + 12816);  // current render target 0
+    std::string r = rect ? Fmt("rect=%u,%u,%u,%u", LD32(rect), LD32(rect + 4), LD32(rect + 8),
+                               LD32(rect + 12))
+                         : std::string("rect=full");
+    std::string pt = point ? Fmt("point=%u,%u", LD32(point), LD32(point + 4))
+                           : std::string("point=0,0");
+    std::string key = Fmt("surf=%08X -> dest=%08X flags=%08X %s %s level=%u slice=%u "
+                          "clearcolor=%08X lr=%08X",
+                          surf, dest, flags, r.c_str(), pt.c_str(), ctx.r8.u32, ctx.r9.u32,
+                          ctx.r10.u32, uint32_t(ctx.lr));
+    if (Note("resolve", key)) {
+      Out("NEW resolve %s", key.c_str());
+      Out("    source %s", DescribeSurface(base, surf).c_str());
+      Out("    dest   %s", DescribeTexture(base, dest).c_str());
+    } else if (g_detail) {
+      Out("Resolve %s", key.c_str());
+    }
+  }
+  __imp__sub_82622140(ctx, base);
+}
 
 // Present (first half). The swap itself, 8261FE50, is hooked in main.cpp.
 DECLARE_REX_FUNC(sub_8261F990);

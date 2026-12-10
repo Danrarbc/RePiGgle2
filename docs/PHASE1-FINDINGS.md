@@ -41,11 +41,11 @@ Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. T
 - **Viewports seen:** 1280×720 (the frame), 810×720 (the board), 140×128 (a small target, still to identify) and the default 65535×65535.
 - **Resolves come from two places:**
   - `8247982C`: once per frame, the full frame, before present.
-  - `824A5560`: the board target copied into a texture.
+  - `824A5560`: a render-to-texture target (the board, the 140×128 one) copied into its texture.
 
-  Arguments are still logged raw. r6 points to a per-target structure (6 distinct values).
+  Decoded below. r6 is the destination texture.
 - **Clear** (`8261EE00`): r6 = flags (`0x0F`, plus `0x31` once at boot), r7 = ARGB colour (black or transparent), f1 = Z (1.0). r8 looks like stale data rather than a parameter.
-- **SetRenderTarget family** (`8261AE40` / `8261B4A8` / `8261B1D0`): 83 distinct argument sets, still logged raw. Needs decoding before Phase 2.
+- **SetRenderTarget family** (`8261AE40` / `8261B4A8` / `8261B1D0`): decoded below.
 
 **Render-state setters.** All of them write the device's register shadow and nothing else. Values seen after start-up:
 
@@ -61,9 +61,30 @@ Source: the shadow-hook build (`-DREPIGGLE2_SHADOW_HOOKS=ON`) on Linux x86-64. T
 
 Since BeginVertices flushes this state, a native renderer can read it all from the device at draw time. Only the values above need supporting.
 
+## Render targets and resolves, decoded from the code
+
+**The frame is drawn into a texture, then presented as a texture:**
+
+1. The engine draws each frame into a render-to-texture target: the app object's `+3256`, a 1280×720 surface paired with a texture.
+2. Render-to-texture targets the engine switches to and from, the 810×720 board and the 140×128 one, are resolved into their own textures when it switches away. The game's wrapper `824A5480(renderer, {colourSurface, depthSurface})` does this:
+   - If the colour surface is unchanged, it does nothing.
+   - Otherwise it flushes the pending sprite batch.
+   - If the current target is a render-to-texture target (`renderer+124`, whose `+28 → +4 → [0]` is the D3D texture) that has been drawn to, it calls `Resolve(dev, 0, NULL, thatTexture, …)` and marks it resolved (`+196`).
+   - Then `SetRenderTarget(dev, 0, colourSurface)` (`8261B4A8`, a tail branch to `8261AE40`) and `SetDepthStencilSurface(dev, depthSurface)` (`8261B1D0`).
+3. At frame end (`824797BC`), if the frame target is current, it's resolved into the front-buffer texture. Then `8261FE48(dev)` and `8261FE50(dev, frontBufferTexture, 0)`, the swap main.cpp already hooks.
+
+**Signatures:**
+
+- `SetRenderTarget(dev, index, surface)` (`8261AE40`). It stores the surface at `dev+12816+4×index`, copies its RB_COLOR_INFO into the register shadow, and resets the viewport through `8261ADB0`.
+- `SetDepthStencilSurface(dev, surface)` (`8261B1D0`).
+- `Resolve(dev, flags, srcRect, destTexture, destPoint, destLevel, destSliceOrFace, clearColor, f1 = clearZ, stack: clearStencil, params)` (`82622140`). The game always passes flags 0, a NULL rectangle (the whole surface) and no clear, so it's a plain full copy of render target 0 into `destTexture`.
+- **Surface object:** `+24` RB_SURFACE_INFO (pitch, MSAA), `+28` RB_COLOR_INFO (EDRAM base, colour format). The width and height are elsewhere in the header; the shadow hooks now dump the header once per surface to find them.
+
+**For a native renderer:** each surface becomes an image, and each resolve records "this surface's contents belong to this texture". The board and the frame are then sampled straight from the images they were drawn into, with no copy. Present shows the front-buffer texture's image. Resolve only needs a real copy if the game ever resolves one surface into two different textures; the next log will show whether that happens.
+
 ## What's still open
 
-1. Decode the SetRenderTarget and Resolve arguments: which surface, which destination texture, and the rectangle.
+1. Run the updated shadow build: it logs each surface's header (to find the size field) and every surface → texture resolve pair.
 2. Identify the 140×128 target.
 3. Log texture releases, to measure how many atlases are resident at once.
 4. Confirm whether untextured draws use a white texture or a different shader path.
