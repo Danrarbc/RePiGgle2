@@ -6051,6 +6051,10 @@ extern "C" REX_FUNC(sub_8245F948) {
   if (InputTrace() && mgr >= 0x40000000u && mgr < 0x7FFF0000u) {
     // Gamepad object: +4 is its user index (-1 = unassigned, not polled).
     InputTraceChange("GamepadObject user_index", mgr, REX_LOAD_U32(mgr + 4), uint32_t(ctx.lr));
+    // +448 player profile object (0 = none), +584 set-up flag.
+    InputTraceChange("GamepadObject profile|setup", mgr,
+                     (uint64_t(REX_LOAD_U32(mgr + 448)) << 8) | REX_LOAD_U8(mgr + 584),
+                     uint32_t(ctx.lr));
   }
   __imp__sub_8245F948(ctx, base);
   if (mgr >= 0x40000000u && mgr < 0x7FFF0000u) {
@@ -6227,6 +6231,26 @@ extern "C" REX_FUNC(sub_82317EC8) {
   __imp__sub_82317EC8(ctx, base);
   if (Pad2Signin() && user == 1) ctx.r3.u64 = 1;  // eXUserSigninState_SignedInLocally
   if (InputTrace()) InputTraceChange("GetSigninState", user, ctx.r3.u32, lr);
+}
+
+// XamUserGetName wrapper (r3 = user index, r4 = buffer, r5 = size). The
+// gamepad poller (8245F948) calls it the first time a controller reports in;
+// with a name it creates the player profile for that controller (pad+448)
+// and marks it set up (pad+584). Without one, the controller's buttons still
+// arrive but it never gets a player, so Duel can't use it.
+DECLARE_REX_FUNC(sub_82317EC0);
+extern "C" REX_FUNC(sub_82317EC0) {
+  const uint32_t user = ctx.r3.u32, buf = ctx.r4.u32, size = ctx.r5.u32;
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (Pad2Signin() && user == 1 && buf && size >= 9) {
+    static const char kName[] = "Player 2";
+    for (uint32_t i = 0; i < sizeof(kName); ++i) REX_STORE_U8(buf + i, uint8_t(kName[i]));
+    ctx.r3.u64 = 0;
+    if (InputTrace()) InputTraceChange("GetUserName(fake)", user, 0, lr);
+    return;
+  }
+  __imp__sub_82317EC0(ctx, base);
+  if (InputTrace()) InputTraceChange("GetUserName", user, ctx.r3.u32, lr);
 }
 
 // Sign-in helper (r3 = user index, 255 = any).
