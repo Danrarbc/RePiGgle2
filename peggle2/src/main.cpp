@@ -2796,6 +2796,85 @@ extern "C" REX_FUNC(sub_826199B0) {
 }
 
 // ---------------------------------------------------------------------------
+// Host keyboard state for the F-key hotkeys and F1 menu navigation.
+// Windows polls GetAsyncKeyState. Other desktop platforms have no equivalent, so
+// track key state from the SDK window's input events (whose VirtualKey codes are
+// the Win32 VK_ values) and answer with the same bits.
+// ---------------------------------------------------------------------------
+#if !defined(_WIN32) && !REX_PLATFORM_IOS
+#define PEGGLE_HOST_KEY_TRACKER 1
+#ifndef VK_RETURN
+#define VK_RETURN 0x0D
+#define VK_ESCAPE 0x1B
+#define VK_LEFT 0x25
+#define VK_UP 0x26
+#define VK_RIGHT 0x27
+#define VK_DOWN 0x28
+#define VK_F1 0x70
+#define VK_F2 0x71
+#define VK_F3 0x72
+#define VK_F6 0x75
+#define VK_F7 0x76
+#define VK_F9 0x78
+#endif
+
+class HostKeyTracker final : public rex::ui::WindowInputListener,
+                             public rex::ui::WindowListener {
+ public:
+  void Attach(rex::ui::Window* window) {
+    if (!window) return;
+    focused_.store(window->HasFocus(), std::memory_order_relaxed);
+    // Highest z-order so the tracker sees keys before ImGui or other listeners
+    // can mark them handled; it never marks them handled itself.
+    window->AddInputListener(this, SIZE_MAX);
+    window->AddListener(this);
+  }
+  void OnKeyDown(rex::ui::KeyEvent& e) override { Set(e, true); }
+  void OnKeyUp(rex::ui::KeyEvent& e) override { Set(e, false); }
+  void OnGotFocus(rex::ui::UISetupEvent&) override {
+    focused_.store(true, std::memory_order_relaxed);
+  }
+  void OnLostFocus(rex::ui::UISetupEvent&) override {
+    focused_.store(false, std::memory_order_relaxed);
+    for (auto& k : down_) k.store(false, std::memory_order_relaxed);
+  }
+  // GetAsyncKeyState bits: 0x8000 = down now, 0x0001 = pressed since the last call.
+  uint16_t Poll(int vk) {
+    if (vk <= 0 || vk >= 256) return 0;
+    uint16_t state = down_[vk].load(std::memory_order_relaxed) ? 0x8000 : 0;
+    if (pressed_[vk].exchange(false, std::memory_order_relaxed)) state |= 0x0001;
+    return state;
+  }
+  bool focused() const { return focused_.load(std::memory_order_relaxed); }
+
+ private:
+  void Set(const rex::ui::KeyEvent& e, bool down) {
+    const int vk = static_cast<int>(e.virtual_key());
+    if (vk <= 0 || vk >= 256) return;
+    if (down && !down_[vk].load(std::memory_order_relaxed)) {
+      pressed_[vk].store(true, std::memory_order_relaxed);
+    }
+    down_[vk].store(down, std::memory_order_relaxed);
+  }
+  std::atomic<bool> down_[256] = {};
+  std::atomic<bool> pressed_[256] = {};
+  std::atomic<bool> focused_{false};
+};
+static HostKeyTracker g_host_keys;
+#endif
+
+static inline uint16_t PeggleKeyState(int vk) {
+#ifdef _WIN32
+  return static_cast<uint16_t>(GetAsyncKeyState(vk));
+#elif defined(PEGGLE_HOST_KEY_TRACKER)
+  return g_host_keys.Poll(vk);
+#else
+  (void)vk;
+  return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Presentation Swap Wrapper (0x8261FE50) calling VdSwap
 // ---------------------------------------------------------------------------
 DECLARE_REX_FUNC(sub_8261FE50);
@@ -2804,10 +2883,10 @@ extern "C" REX_FUNC(sub_8261FE50) {
   ScopedMainThreadStage stage_guard("sub_8261FE50");
   g_hook_total_calls.fetch_add(1, std::memory_order_relaxed);
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PEGGLE_HOST_KEY_TRACKER)
   // Edge-detected keyboard polling for F1 and menu navigation
   auto poll_key_edge = [](int vk, bool& prev_state) -> bool {
-    SHORT state = GetAsyncKeyState(vk);
+    const uint16_t state = PeggleKeyState(vk);
     bool down = (state & 0x8000) != 0;
     bool pressed = ((state & 0x0001) != 0) || (down && !prev_state);
     prev_state = down;
@@ -2827,10 +2906,14 @@ extern "C" REX_FUNC(sub_8261FE50) {
   static bool prev_enter = false;
   static bool prev_esc = false;
 
+#ifdef _WIN32
   HWND fg_swap = GetForegroundWindow();
   DWORD fg_pid = 0;
   if (fg_swap) GetWindowThreadProcessId(fg_swap, &fg_pid);
   bool swap_game_active = (fg_pid == GetCurrentProcessId());
+#else
+  bool swap_game_active = g_host_keys.focused();
+#endif
 
   if (poll_key_edge(VK_F1, prev_f1) && swap_game_active) {
     bool cur = g_menu_open.load(std::memory_order_relaxed);
@@ -5182,6 +5265,9 @@ void Peggle2App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   if (drawer) {
     new ReXGlueSettingsDialog(drawer);
   }
+#ifdef PEGGLE_HOST_KEY_TRACKER
+  g_host_keys.Attach(window());
+#endif
 }
 
 static std::filesystem::path ResolveGameDataFolder(const std::filesystem::path& requested) {
