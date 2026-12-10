@@ -6191,15 +6191,10 @@ static bool EnvFlag(const char* name) {
 }
 
 // RePiGgle2 diagnostics: REPIGGLE2_INPUT_TRACE=1 prints, whenever it changes,
-// what each controller index returns, which gamepad objects exist, and the
-// sign-in checks. REPIGGLE2_PAD2_SIGNIN=1 (with the keyboard as controller 2)
-// also reports user index 1 as signed in locally.
+// what each controller index returns, each gamepad object's user index and
+// player profile, and the sign-in checks.
 static bool InputTrace() {
   static const bool on = EnvFlag("REPIGGLE2_INPUT_TRACE");
-  return on;
-}
-static bool Pad2Signin() {
-  static const bool on = KeyboardAsPad2() && EnvFlag("REPIGGLE2_PAD2_SIGNIN");
   return on;
 }
 static void InputTraceLine(const char* fmt, ...) {
@@ -6223,13 +6218,13 @@ static void InputTraceChange(const char* what, uint32_t key, uint64_t value, uin
   InputTraceLine("%s key=%u -> %llX (lr=%08X)", what, key, (unsigned long long)value, lr);
 }
 
-// XamUserGetSigninState wrapper (r3 = user index).
+// XamUserGetSigninState wrapper (r3 = user index). Traced only: the game
+// never asks it about user 1.
 DECLARE_REX_FUNC(sub_82317EC8);
 extern "C" REX_FUNC(sub_82317EC8) {
   const uint32_t user = ctx.r3.u32;
   const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_82317EC8(ctx, base);
-  if (Pad2Signin() && user == 1) ctx.r3.u64 = 1;  // eXUserSigninState_SignedInLocally
   if (InputTrace()) InputTraceChange("GetSigninState", user, ctx.r3.u32, lr);
 }
 
@@ -6237,12 +6232,13 @@ extern "C" REX_FUNC(sub_82317EC8) {
 // gamepad poller (8245F948) calls it the first time a controller reports in;
 // with a name it creates the player profile for that controller (pad+448)
 // and marks it set up (pad+584). Without one, the controller's buttons still
-// arrive but it never gets a player, so Duel can't use it.
+// arrive but it never gets a player, so Duel can't use it. With the keyboard
+// as controller 2, user 1 is called "Player 2".
 DECLARE_REX_FUNC(sub_82317EC0);
 extern "C" REX_FUNC(sub_82317EC0) {
   const uint32_t user = ctx.r3.u32, buf = ctx.r4.u32, size = ctx.r5.u32;
   const uint32_t lr = uint32_t(ctx.lr);
-  if (Pad2Signin() && user == 1 && buf && size >= 9) {
+  if (KeyboardAsPad2() && user == 1 && buf && size >= 9) {
     static const char kName[] = "Player 2";
     for (uint32_t i = 0; i < sizeof(kName); ++i) REX_STORE_U8(buf + i, uint8_t(kName[i]));
     ctx.r3.u64 = 0;

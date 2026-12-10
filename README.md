@@ -19,6 +19,16 @@ Early work. Nothing here is faster than upstream yet. See [docs/PLAN.md](docs/PL
 
 Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and `peggle2/CMakePresets.json`. The native renderer will be a build option (the SDK GPU path stays available as a fallback).
 
+## Options
+
+Set as environment variables when starting the game:
+
+| Variable | Effect |
+|---|---|
+| `REPIGGLE2_KEYBOARD_AS_PAD2=1` | The keyboard becomes controller 2 (player 2 is named "Player 2"), so Duel works with one physical controller. Keys: WASD/arrows move and aim, Space/Enter = A, Backspace/Tab = B, E/Q = X, F = Y, Esc = Start, Shift = left trigger. The mouse stays on controller 1. |
+| `REPIGGLE2_INPUT_TRACE=1` | Prints `[RP2-INPUT]` lines about controller polling, player profiles and sign-in checks. |
+| `REPIGGLE2_SHADOW_DETAIL_EVERY=N` | Shadow-hook builds only: log every Direct3D call for one frame every N frames (default 1800, 0 = off). |
+
 ## Relationship to upstream
 
 RePiGgle2 started from Peggle 2 Recomp at its `linux-build-fixes` branch (Linux build fixes, mouse and keyboard input), with full history kept. Fixes that aren't Pi-specific are meant to go back upstream. Upstream's Windows and iOS CI workflows are kept but only run when started by hand, so this repo doesn't publish Peggle 2 Recomp releases.
