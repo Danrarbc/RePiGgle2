@@ -78,7 +78,7 @@ The Pi 4's V3DV driver has no BC (DXT) texture support (`textureCompressionBC = 
 | `82618388`, `826182F8` (+ others via the table) | 720k, 96k | **Render-state functions,** called indirectly through the device's function table from `824CFC84`. All ~100 are called once by `82628C6C` at device creation to set defaults. | `824CFC84` |
 | `8261D0A0` | 1.6M | SetTexture (refcounted, takes a critical section) | `824D11AC` |
 | `826118F8` → `82616B00` | ~1.6M | Texture-fetch-constant setup that goes with SetTexture | `824D1148` |
-| `8261AD10` | 453k | Stream / shader binding setter | `824A5DFC`, `824A5DA4`, `824CFF88`, internal |
+| `8261AD10` | 453k | SetViewport (converts the D3DVIEWPORT9 ints to floats) | `824A5DFC`, `824A5DA4`, `824CFF88`, internal |
 | `8261B1D0`, `8261AE40`, `8261B4A8` | 174k | SetRenderTarget for the board texture | wrapper `824A5480` |
 | `8261EE00` | 113k | Clear | `824A5DC8`, `824A4088` |
 | `82622140` → `82620FE8` | 108k | **Resolve:** 59,470 full-frame + 48,303 board copies, matching the 2 resolve shapes logged | `8247982C`, `824A5560` |

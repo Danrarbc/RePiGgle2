@@ -37,6 +37,13 @@ set(PEGGLE2_SOURCES
     src/rex_engine_monitor.cpp
 )
 
+# RePiGgle2 Phase 1: log the game's Direct3D calls while still rendering
+# through the SDK GPU path. See src/repiggle2/shadow_hooks.cpp.
+option(REPIGGLE2_SHADOW_HOOKS "Build the RePiGgle2 Direct3D shadow hooks" OFF)
+if(REPIGGLE2_SHADOW_HOOKS)
+    list(APPEND PEGGLE2_SOURCES src/repiggle2/shadow_hooks.cpp)
+endif()
+
 if(APPLE AND IOS)
     if(NOT REXSDK_DIR)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/CMakeLists.txt")

@@ -25,7 +25,13 @@ Strong overrides of the Direct3D functions found by the runtime trace (see the f
 - CreateDevice `8261DAB0`, resource create `8261CE48` / `8261CF68`, the `82457600` group, lock / unlock `8261C818` / `8261CE28`, `8261B5E8` / `82616898`
 - Video draw `82622660`
 
-Built behind a CMake option (`REPIGGLE2_SHADOW_HOOKS`), off by default.
+Built behind a CMake option (`REPIGGLE2_SHADOW_HOOKS`), off by default. Code: `peggle2/src/repiggle2/shadow_hooks.cpp`.
+
+Found so far, from reading the recompiled code:
+
+- **Draws are DrawPrimitiveUP-style.** The engine's wrapper `824A3EB0(this, primType, primCount, vertices, stride, …)` calls BeginVertices(device, prim, vertexCount, stride), memcpys the vertices from guest memory into the returned pointer, then calls EndVertices. Engine primitive types are the PC D3D ones (4 list, 5 strip, 6 fan, 3 line strip), mapped to 360 values. So a native renderer gets plain vertex arrays, with no vertex buffers to track.
+- **The device keeps a shadow of the GPU state,** and BeginVertices flushes the dirty parts to PM4. At draw time the state can be read straight from the device: fetch constants at `dev+1152`, VS constants at `dev+1920`, PS constants at `dev+6016`, blend control at `dev+12280`, the texture per stage at `dev+12920`, and the current VS/PS objects at `dev+13068` / `dev+13072`. That means far fewer setters need hooking.
+- `8261AD10` is SetViewport, not a stream setter as the first trace guessed. `826182F8` / `82618388` set SRCBLEND / DESTBLEND.
 
 Done when: a full session's log explains every per-frame call (vertex format, shader hashes, texture addresses and formats, render targets) with nothing unaccounted for.
 
