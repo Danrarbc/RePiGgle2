@@ -71,6 +71,7 @@
 #include "cheats.h"
 #include "rex_engine_monitor.h"
 #include "repiggle2/thread_dump.h"
+#include "repiggle2/loader_dump.h"
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
 
@@ -3988,6 +3989,15 @@ static void WriteGuestHangLog(const rex::RexBootTelemetrySnapshot& boot_tel, uin
   // threads), CPU use and kernel wait, to see what the main thread waits on.
   std::fflush(f);
   repiggle2::WriteAllThreadStacks(f, g_main_xthread_tid.load(std::memory_order_relaxed));
+  // If the main thread is polling a critical section (the level-load hang),
+  // dump the resource loader that owns it; r4 still holds the resource id.
+  for (uint32_t i = total_imp; i > start_imp; --i) {
+    const auto& imp = boot_tel.last_imports[i - 1];
+    if (imp.name && std::strstr(imp.name, "RtlTryEnterCriticalSection")) {
+      repiggle2::WriteLoaderState(f, imp.r3, imp.r4);
+      break;
+    }
+  }
 #endif
   std::fflush(f);
   std::fclose(f);
