@@ -38,6 +38,7 @@ constexpr uint16_t kBtnA = 0x1000;
 constexpr uint32_t kLevelOffset = 988;  // GameRules: level entry
 constexpr uint32_t kLoadedFlag = 980;   // GameRules: a level is loaded (byte; +981: running)
 constexpr uint32_t kNameOffset = 40;    // level entry: file name (std::string)
+constexpr uint32_t kBackgroundOffset = 412;  // level entry: background record
 constexpr uint32_t kFlagRestart = 17;    // request flags object: restart (16 is quit)
 
 enum class Stage {
@@ -67,6 +68,9 @@ std::atomic<int> g_pad_polls{0};
 uint32_t g_screen = 0;        // gameplay screen the last load was asked of
 uint32_t g_state_offset = 0;  // its state word (0: none), logged while waiting
 uint64_t g_last_state_log_ms = 0;
+bool g_bg_pending = false;    // the next background setup gets the benchmark's entry
+uint64_t g_bg_begin_ms = 0;
+double g_bg_ms = 0;
 std::atomic<bool> g_stop_replay{false};
 std::atomic<int> g_exit_code{-1};
 std::atomic<bool> g_load_seen{false};
@@ -115,6 +119,19 @@ bool IsEntry(uint8_t* base, uint32_t p, std::string* name) {
   return ReadName(base, p + kNameOffset, name);
 }
 
+// Any printable MSVC std::string (for log lines).
+std::string ReadText(uint8_t* base, uint32_t s) {
+  const uint32_t size = Load32(base, s + 16), cap = Load32(base, s + 20);
+  if (size == 0 || size > 120 || cap < size || cap > 4096) return "?";
+  const uint32_t p = cap >= 16 ? Load32(base, s) : s;
+  if (p < 0x30000000u || p >= 0x80000000u) return "?";
+  std::string out(reinterpret_cast<const char*>(base + p), size);
+  for (char c : out) {
+    if (c < 32 || c > 126) return "?";
+  }
+  return out;
+}
+
 // The level manager keeps its entries in an array of pointers: find every
 // word that points at the known entry and take the longest run of
 // neighbouring words that all point at entries (objects with a ".lvl" name
@@ -143,12 +160,20 @@ void FindLevels(uint8_t* base, uint32_t known) {
   }
   std::fprintf(stderr, "[RP2-BENCH] known entry %08X: %zu pointers to it; longest entry array at %08X\n",
                known, refs, best_first);
+  size_t repeats = 0;
   for (const Level& l : found) {
     if (!g_filter.empty() && l.file.find(g_filter) == std::string::npos) continue;
+    bool seen = false;
+    for (const Level& k : g_levels) seen = seen || k.file == l.file;
+    if (seen) {
+      ++repeats;  // challenge entries reuse the main levels' files
+      continue;
+    }
     g_levels.push_back(l);
   }
+  std::fprintf(stderr, "[RP2-BENCH] skipping %zu entries that repeat a level file\n", repeats);
   g_end = std::min(g_levels.size(), g_count > g_levels.size() ? g_levels.size() : g_next + g_count);
-  std::fprintf(stderr, "[RP2-BENCH] %zu level entries found (%zu after the filter), running %zu-%zu:\n",
+  std::fprintf(stderr, "[RP2-BENCH] %zu level entries found (%zu to run after the filter), running %zu-%zu:\n",
                found.size(), g_levels.size(), g_next, g_end ? g_end - 1 : 0);
   for (size_t i = 0; i < g_levels.size(); ++i) {
     std::fprintf(stderr, "[RP2-BENCH]   %zu: %08X %s\n", i, g_levels[i].entry, g_levels[i].file.c_str());
@@ -263,6 +288,27 @@ void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result) {
   g_load_seen.store(true);
 }
 
+uint32_t OnBackgroundBegin(uint32_t entry, uint8_t* base) {
+  if (!Enabled()) return entry;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_bg_begin_ms = NowMs();
+  if (!g_bg_pending || g_current < 0) return entry;
+  g_bg_pending = false;
+  const uint32_t mine = g_levels[g_current].entry;
+  const uint32_t bg = Load32(base, mine + kBackgroundOffset);
+  std::fprintf(stderr, "[RP2-BENCH] level %d %s: background %s (record %08X; the game asked for entry %08X)\n",
+               g_current, g_levels[g_current].file.c_str(),
+               bg >= 0x40000000u && bg < 0x50000000u ? ReadText(base, bg + 28).c_str() : "none", bg, entry);
+  return mine;
+}
+
+void OnBackgroundEnd() {
+  if (!Enabled()) return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_bg_ms = double(NowMs() - g_bg_begin_ms);
+  std::fprintf(stderr, "[RP2-BENCH] background set up in %.0f ms\n", g_bg_ms);
+}
+
 void OnGameScreenUpdate(uint32_t screen, uint8_t* base, const ScreenLayout& layout) {
   if (!Enabled()) return;
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -288,6 +334,8 @@ void OnGameScreenUpdate(uint32_t screen, uint8_t* base, const ScreenLayout& layo
   }
   g_current = int(g_next);
   ++g_next;
+  g_bg_pending = true;
+  g_bg_ms = 0;
   g_load_seen.store(false);
   g_restart_ms = NowMs();
   g_last_state_log_ms = g_restart_ms;
@@ -325,14 +373,14 @@ void Tick(uint64_t now) {
         const uint64_t ready_ms = g_restart_ms ? now - g_restart_ms : 0;
         if (g_current >= 0) {
           std::fprintf(stderr,
-                       "[RP2-BENCH] level %d %s: ready to aim %llu ms after Restart (file load "
-                       "%.0f ms); measuring %d s\n",
+                       "[RP2-BENCH] level %d %s: ready to aim %llu ms after the switch (background "
+                       "%.0f ms, file load %.0f ms); measuring %d s\n",
                        g_current, g_levels[g_current].file.c_str(),
-                       static_cast<unsigned long long>(ready_ms), g_load_ms, g_seconds);
+                       static_cast<unsigned long long>(ready_ms), g_bg_ms, g_load_ms, g_seconds);
           char line[200];
-          std::snprintf(line, sizeof line, "%d %s ready %llu ms, file %.0f ms", g_current,
-                        g_levels[g_current].file.c_str(), static_cast<unsigned long long>(ready_ms),
-                        g_load_ms);
+          std::snprintf(line, sizeof line, "%d %s ready %llu ms, background %.0f ms, file %.0f ms",
+                        g_current, g_levels[g_current].file.c_str(),
+                        static_cast<unsigned long long>(ready_ms), g_bg_ms, g_load_ms);
           g_summary.push_back(line);
           Enter(Stage::kMeasure, now);
           g_last_fire_ms = now;

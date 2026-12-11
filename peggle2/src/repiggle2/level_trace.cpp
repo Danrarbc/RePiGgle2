@@ -25,6 +25,7 @@ DECLARE_REX_FUNC(sub_821AC918);  // LevelMgr::Load (level list JSON)
 DECLARE_REX_FUNC(sub_821C61F8);  // "Beat level %d": next-level search
 DECLARE_REX_FUNC(sub_822996E0);  // gameplay screen update (handles restart/quit requests)
 DECLARE_REX_FUNC(sub_8228F120);  // the other gameplay screen class's update
+DECLARE_REX_FUNC(sub_821552C0);  // scenery: set up the background and music of a level entry
 DECLARE_REX_FUNC(sub_821CA730);  // GameRules: stop the level (clears +981)
 DECLARE_REX_FUNC(sub_821CA238);  // GameRules: unload the level (if stopped; clears +980)
 
@@ -128,14 +129,22 @@ extern "C" REX_FUNC(sub_822996E0) {
 }
 
 // Request byte S+60, flags object S+56; its restart (flag +17) only resets
-// the board. The level is loaded in state 2 of its state machine (S+36),
-// which reloads GameRules+988 through S+68's method 20 (sub_8219F5A0), so
-// the benchmark sets that state.
+// the board. Its state machine (S+36) sets a level up in state 1
+// (sub_8228FA80: picks the entry, background and music through
+// sub_821552C0) and loads it in state 2 (S+68's method 20, sub_8219F5A0,
+// GameRules+988), so the benchmark sets state 1.
 extern "C" REX_FUNC(sub_8228F120) {
   REX_FUNC_PROLOGUE();
-  static const repiggle2::bench::ScreenLayout kLayout{"8228F120", 60, 56, 0, 36, 2};
+  static const repiggle2::bench::ScreenLayout kLayout{"8228F120", 60, 56, 0, 36, 1};
   repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base, kLayout);
   __imp__sub_8228F120(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_821552C0) {
+  REX_FUNC_PROLOGUE();
+  ctx.r4.u32 = repiggle2::bench::OnBackgroundBegin(ctx.r4.u32, base);
+  __imp__sub_821552C0(ctx, base);
+  repiggle2::bench::OnBackgroundEnd();
 }
 
 extern "C" REX_FUNC(sub_821CA298) {

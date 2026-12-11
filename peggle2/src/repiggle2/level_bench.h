@@ -1,7 +1,8 @@
 // RePiGgle2: per-level benchmark. REPIGGLE2_BENCH=1 turns it on (with a
 // replay that reaches a level, e.g. RP2_REPLAY). Once the replay has loaded a
 // level, the benchmark stops the replay and, for each level entry the game
-// knows, asks the gameplay screen to restart in place with that entry,
+// knows (once per level file), has the gameplay screen set that entry up
+// in place (background, music, level file),
 // waits for it to load, then plays for REPIGGLE2_BENCH_SECONDS (default 15)
 // with infinite balls, firing every few seconds. Log lines start
 // "[RP2-BENCH]"; the renderer's own stats lines fall between them.
@@ -34,6 +35,12 @@ bool Finished(int* exit_code);
 // the hook then stops and unloads the current level first.
 bool OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
 void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result);
+// From the hook on the level's background/music setup (sub_821552C0,
+// r4 = level entry): returns the entry to use (the benchmark's own, once
+// per switch), and the end of that call.
+uint32_t OnBackgroundBegin(uint32_t entry, uint8_t* base);
+void OnBackgroundEnd();
+
 // How to make a gameplay screen class load another level. Either a restart
 // request (pending byte, request flags object with byte +17: restart, and
 // the entry the restart loads), or, with state set, putting its state
