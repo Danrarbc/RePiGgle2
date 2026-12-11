@@ -18,6 +18,7 @@ WORK="$(mkdir -p "${1:-$REPO/build-pi4}" && cd "${1:-$REPO/build-pi4}" && pwd)"
 TOOLCHAIN="$REPO/port/batocera-pi4/aarch64-pi4.cmake"
 PATCH="$REPO/sdk-patches/rexglue-sdk-${SDK_COMMIT:0:8}.patch"
 JOBS="${JOBS:-$(nproc)}"
+# Ubuntu's arm64 Vulkan runtime has no libvulkan.so link; point at the .so.1.
 
 # 1. SDK source at the pinned commit, patched.
 if [ ! -f "$WORK/sdk/.repiggle2-patched" ]; then
@@ -43,7 +44,8 @@ ninja -C "$WORK/sdk-build" -j "$JOBS" install
 # 3. Game, with the native renderer.
 cmake -S "$REPO/peggle2" -B "$WORK/game-build" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="$WORK/sdk-install" -DREPIGGLE2_NATIVE=ON
+  -DCMAKE_PREFIX_PATH="$WORK/sdk-install" -DREPIGGLE2_NATIVE=ON \
+  -DVulkan_LIBRARY="${VULKAN_LIBRARY:-/usr/lib/aarch64-linux-gnu/libvulkan.so.1}"
 ninja -C "$WORK/game-build" -j "$JOBS" peggle2
 
 # 4. Package.
