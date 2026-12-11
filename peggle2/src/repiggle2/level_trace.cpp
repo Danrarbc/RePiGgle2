@@ -23,6 +23,7 @@ DECLARE_REX_FUNC(sub_821A12E8);  // caller of sub_821CA298
 DECLARE_REX_FUNC(sub_82249828);  // caller of sub_8224A550
 DECLARE_REX_FUNC(sub_821AC918);  // LevelMgr::Load (level list JSON)
 DECLARE_REX_FUNC(sub_821C61F8);  // "Beat level %d": next-level search
+DECLARE_REX_FUNC(sub_822996E0);  // gameplay screen update (handles restart/quit requests)
 
 namespace {
 
@@ -114,6 +115,12 @@ TRACE_HOOK(sub_821AFF98, "LoadLevelFile(sub_821AFF98)", {
 })
 // GameRules::LoadLevel (this = GameRules; loads the entry at +988). The
 // benchmark may swap the entry in first.
+extern "C" REX_FUNC(sub_822996E0) {
+  REX_FUNC_PROLOGUE();
+  repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base);
+  __imp__sub_822996E0(ctx, base);
+}
+
 extern "C" REX_FUNC(sub_821CA298) {
   REX_FUNC_PROLOGUE();
   const uint32_t game_rules = ctx.r3.u32;

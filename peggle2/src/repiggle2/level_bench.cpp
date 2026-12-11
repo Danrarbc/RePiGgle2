@@ -5,8 +5,11 @@
 // MSVC std::string at +40. GameRules::LoadLevel (sub_821CA298) loads the
 // entry at GameRules+988. The benchmark finds all entries once a level has
 // loaded normally (from the array of entry pointers that holds the known
-// one), then restarts the level from the pause menu and swaps the
-// next entry in as the reload starts.
+// one), then has the game restart in place with each entry in turn: the
+// gameplay screen's update (sub_822996E0, this = screen S) handles a
+// restart request (S+504 set and flag +17 of the object at S+1028) by
+// tearing the session down and calling sub_82298CF8(S), which loads the
+// entry at S+476. The pause menu isn't used.
 
 #include "level_bench.h"
 
@@ -31,17 +34,20 @@
 namespace repiggle2::bench {
 namespace {
 
-constexpr uint16_t kBtnUp = 0x0001, kBtnDown = 0x0002, kBtnStart = 0x0010, kBtnA = 0x1000;
+constexpr uint16_t kBtnA = 0x1000;
 constexpr uint32_t kLevelOffset = 988;  // GameRules: level entry
 constexpr uint32_t kNameOffset = 40;    // level entry: file name (std::string)
+constexpr uint32_t kScreenEntry = 476;   // gameplay screen: level entry to (re)start
+constexpr uint32_t kScreenPending = 504; // gameplay screen: a request is pending (byte)
+constexpr uint32_t kScreenFlags = 1028;  // gameplay screen: request flags object
+constexpr uint32_t kFlagRestart = 17;    // request flags: restart (16 is quit)
 
 enum class Stage {
   kWaitFirstLoad,  // the replay is still driving
   kSettle,         // a level is loading: wait for aiming
   kMeasure,        // play for the measured window
-  kPause,          // pressed Start: wait for the pause menu
-  kRestartSelect,  // on the pause menu: down to Restart, A
-  kAwaitReload,    // restart chosen: wait for the loader
+  kRequest,        // waiting for the gameplay screen's update to take the restart
+  kAwaitReload,    // restart requested: wait for the loader
   kDone,
 };
 
@@ -58,8 +64,6 @@ size_t g_next = 0;          // index of the level the next reload should load
 int g_current = -1;         // level being measured (-1: the replay's own)
 uint64_t g_restart_ms = 0;  // when Restart was chosen
 uint64_t g_last_fire_ms = 0;
-int g_attempt = 0;
-int g_confirms = 0;
 std::atomic<uint16_t> g_pad{0};
 std::atomic<int> g_pad_polls{0};
 std::atomic<bool> g_stop_replay{false};
@@ -167,14 +171,6 @@ void Shot(const std::string& name) {
 #endif
 }
 
-// Menu-step screenshots, numbered in order, to see what the pause menu did.
-void StepShot(const char* what) {
-  static int n = 0;
-  char buf[96];
-  std::snprintf(buf, sizeof buf, "step-%02d-%s", n++, what);
-  Shot(buf);
-}
-
 void Press(uint16_t buttons, int polls = 6) {
   g_pad.store(buttons);
   g_pad_polls.store(polls);
@@ -235,13 +231,15 @@ void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base) {
     FindLevels(base, entry);
     g_stop_replay.store(true);
     std::fprintf(stderr, "[RP2-BENCH] the replay's level loads; taking over input after it\n");
-  } else if (g_stage == Stage::kAwaitReload && g_next < g_end) {
-    const Level& l = g_levels[g_next];
-    Store32(base, game_rules + kLevelOffset, l.entry);
-    g_current = int(g_next);
-    ++g_next;
-    std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: loading (swapped in for %08X)\n", g_current,
-                 g_levels.size(), l.file.c_str(), entry);
+  } else if (g_stage == Stage::kAwaitReload && g_current >= 0) {
+    const Level& l = g_levels[g_current];
+    if (entry != l.entry) {
+      std::fprintf(stderr, "[RP2-BENCH] the restart is loading %08X, not %08X: swapping it\n", entry,
+                   l.entry);
+      Store32(base, game_rules + kLevelOffset, l.entry);
+    }
+    std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: loading\n", g_current, g_levels.size(),
+                 l.file.c_str());
   } else {
     std::fprintf(stderr, "[RP2-BENCH] level load at stage %d, entry %08X (not swapped)\n",
                  int(g_stage), entry);
@@ -260,15 +258,37 @@ void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result) {
   g_load_seen.store(true);
 }
 
+void OnGameScreenUpdate(uint32_t screen, uint8_t* base) {
+  if (!Enabled()) return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_stage != Stage::kRequest || g_next >= g_end) return;
+  const uint32_t flags = Load32(base, screen + kScreenFlags);
+  if (flags < 0x40000000u || flags >= 0x50000000u) {
+    std::fprintf(stderr, "[RP2-BENCH] gameplay screen %08X: no request object (%08X)\n", screen, flags);
+    return;
+  }
+  if (base[screen + kScreenPending]) return;  // the game has a request of its own pending
+  const Level& l = g_levels[g_next];
+  g_current = int(g_next);
+  ++g_next;
+  Store32(base, screen + kScreenEntry, l.entry);
+  base[flags + kFlagRestart] = 1;
+  base[screen + kScreenPending] = 1;
+  g_load_seen.store(false);
+  g_restart_ms = NowMs();
+  Enter(Stage::kAwaitReload, g_restart_ms);
+  std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: restart requested (screen %08X)\n", g_current,
+               g_levels.size(), l.file.c_str(), screen);
+  std::fflush(stderr);
+}
+
 void Tick(uint64_t now) {
   if (!Enabled()) return;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_stage == Stage::kDone) return;
   const uint64_t in_stage = now - g_stage_ms;
   const auto snap = peggle2::cheats::CaptureLiveSnapshot();
-  const RexScreenId screen = rex_monitor::GetCurrentScreenId();
   const bool aiming = snap.valid && snap.in_gameplay && snap.game_state == 1;
-  const bool ticking = rex_monitor::IsInGameplay();  // the cannon updated in the last 100 ms
 
   switch (g_stage) {
     case Stage::kWaitFirstLoad:
@@ -301,9 +321,7 @@ void Tick(uint64_t now) {
           g_shot_taken = false;
         } else {
           std::fprintf(stderr, "[RP2-BENCH] the replay's level is ready: starting the run\n");
-          g_attempt = 0;
-          Enter(Stage::kPause, now);
-          Press(kBtnStart);
+          Enter(Stage::kRequest, now);
         }
       } else if (in_stage > 60000) {
         Finish(2, "a level never became ready to aim");
@@ -325,67 +343,22 @@ void Tick(uint64_t now) {
           Finish(0, "all levels done");
           break;
         }
-        g_attempt = 0;
-        Enter(Stage::kPause, now);
-        Press(kBtnStart);
+        Enter(Stage::kRequest, now);
       } else if (aiming && now - g_last_fire_ms > 4000) {
         Press(kBtnA, 4);  // fire
         g_last_fire_ms = now;
       }
       break;
 
-    case Stage::kPause:
-      // Paused = the cannon stopped updating (the pause menu is found by
-      // reading pixels, which the native renderer doesn't feed).
-      if (!ticking && in_stage > 800) {
-        std::fprintf(stderr, "[RP2-BENCH] paused (screen %d): Down to Restart\n", int(screen));
-        StepShot("paused");
-        Enter(Stage::kRestartSelect, now);
-        Press(kBtnDown, 4);
-      } else if (in_stage > 4000) {
-        if (++g_attempt > 3) {
-          Finish(3, "Start never paused the game");
-          break;
-        }
-        std::fprintf(stderr, "[RP2-BENCH] not paused yet (screen %d, cannon updating): Start again\n",
-                     int(screen));
-        Enter(Stage::kPause, now);
-        Press(kBtnStart);
-      }
-      break;
-
-    case Stage::kRestartSelect:
-      if (in_stage > 600) {
-        std::fprintf(stderr, "[RP2-BENCH] choosing Restart\n");
-        StepShot("after-down");
-        Press(kBtnA, 4);
-        g_restart_ms = now;
-        g_load_seen.store(false);
-        g_confirms = 0;
-        Enter(Stage::kAwaitReload, now);
-      }
+    case Stage::kRequest:
+      if (in_stage > 5000) Finish(6, "the gameplay screen's update never took the restart request");
       break;
 
     case Stage::kAwaitReload:
       if (g_load_seen.exchange(false)) {
         Enter(Stage::kSettle, now);
-      } else if (ticking && in_stage > 1500) {
-        // Playing again without a reload: that was Resume, not Restart.
-        if (++g_attempt > 3) {
-          Finish(5, "couldn't choose Restart (the game resumed instead)");
-          break;
-        }
-        std::fprintf(stderr, "[RP2-BENCH] the game resumed instead of restarting: pausing again\n");
-        Enter(Stage::kPause, now);
-        Press(kBtnStart);
-      } else if (!ticking && in_stage > 2000 + 1500 * uint64_t(g_confirms) && g_confirms < 3) {
-        // Still paused with no reload: maybe a confirmation. Take the default.
-        ++g_confirms;
-        std::fprintf(stderr, "[RP2-BENCH] no reload yet (screen %d): A (%d)\n", int(screen), g_confirms);
-        StepShot("no-reload");
-        Press(kBtnA, 4);
       } else if (in_stage > 20000) {
-        Finish(4, "Restart did not reload the level (no call to the level loader)");
+        Finish(4, "the restart request didn't reach the level loader");
       }
       break;
 
