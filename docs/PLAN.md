@@ -69,11 +69,20 @@ Carried into Phase 3:
 - Untile Xenos textures; transcode DXT5 → ETC2 (EAC) once, cached on disk by texture hash, since the Pi has no BC support.
 - Video `k_8` planes as per-frame uploads.
 - Drop the 512 MiB GPU memory mirror.
-- ARM64 cross-compile and a Batocera ports package.
+- ARM64 cross-compile and a Batocera ports package. **Done** (clang-20 cross build, `RePiGgle2.sh` launcher, own `data/` folder). Present mode needed an ARM fix: AArch64 flags a virtual member-function pointer in the low bit of the adjustment, not the pointer.
+
+First Pi 4 (2 GB) results, Batocera 44, same input replay as on x86 (156 s):
+- Present mode engaged and DXT5 was decoded on the GPU (4 atlases, 139 MB of RGBA8; a 4096x4096 atlas took 90-180 ms on the Pi).
+- 30 fps presented (p10 28, p90 32), and the game ran two 60 Hz steps per frame, so game time kept pace with real time (1.00x). The old port on the SDK renderer ran at 0.03x.
+- V3D render queue averaged 62% busy (max 87%); compute (DXT5 decode) 0.4%. The SDK path alone kept it at 78-80% while running at 0.03x.
+- Memory: peggle2 RSS up to 558 MB; MemAvailable fell to 87 MB, with about 220 MB of swap in use.
+- **Open bug:** one of two runs hung during the level load, right after the large textures were uploaded. The main guest thread spun inside the sim step (`sub_8242F2C8`), polling one critical section (TryEnter/Leave) forever, with no I/O and the GPU command queue empty. Switching every thread from SCHED_FIFO to SCHED_OTHER did not free it, so it is not starvation. The rerun of the same replay passed, so the hang depends on timing. Not seen on x86. Next: find what the loop waits on (log the guest thread states and the kernel waits of the other threads when the watchdog fires).
 
 ## Phase 4: Pi tuning
 
-- Measure frame time (CPU and V3D) and memory on the Pi.
+- Measure frame time (CPU and V3D) and memory on the Pi. First numbers are under Phase 3.
+- The level-load hang above.
+- Memory headroom: ETC2 instead of RGBA8 would cut the 139 MB of textures to about 35 MB.
 - Fix what the measurements show.
 
 ## Rules for this repo
