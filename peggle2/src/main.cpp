@@ -2317,6 +2317,18 @@ struct ReplayCheatEvent {
 static std::vector<ReplayCheatEvent> g_play_cheat_events;
 static size_t g_play_cheat_cursor = 0;
 
+// RePiGgle2: "# hold <tick> <polls>" lines, written by hand into a recording:
+// from that tick on, every event comes `polls` polls later, so the inputs
+// before it stay as they are (normally released) for that long. For a slower
+// machine (the Pi) that spends more polls on loading screens than the
+// recording did: holding while the game waits for input is harmless.
+struct ReplayHold {
+  uint64_t tick = 0;   // in the file's ticks
+  uint64_t polls = 0;
+};
+static std::vector<std::pair<uint64_t, uint64_t>> g_play_holds;  // (replay tick, polls)
+static size_t g_play_hold_cursor = 0;
+
 static std::vector<InputSample> g_play_events;
 static size_t g_play_cursor = 0;
 static InputSample g_play_current{};
@@ -2425,6 +2437,8 @@ static void StopInputReplayLocked(const char* reason) {
   g_play_snap_cursor = 0;
   g_play_cheat_events.clear();
   g_play_cheat_cursor = 0;
+  g_play_holds.clear();
+  g_play_hold_cursor = 0;
   g_play_exit_tick = 0;
   g_play_prev_action_mask = 0;
   g_play_dpad_mask = 0;
@@ -2487,6 +2501,7 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   std::vector<ReplaySnapEvent> parsed_snap;
   std::vector<ReplayEdramEvent> parsed_edram;
   std::vector<ReplayCheatEvent> parsed_cheat;
+  std::vector<ReplayHold> parsed_holds;
   uint64_t parsed_exit_tick = 0;
   bool has_end_tick = false;
   uint64_t parsed_end_tick = 0;
@@ -2540,6 +2555,9 @@ static bool StartInputReplay(const std::filesystem::path& path) {
             parsed_end_tick = (std::max)(parsed_end_tick, ce.tick + 1);
             has_end_tick = true;
           }
+        } else if (tag == "hold") {
+          ReplayHold h{};
+          if (iss >> h.tick >> h.polls && h.polls > 0) parsed_holds.push_back(h);
         } else if (tag == "exit") {
           uint64_t val = 0;
           if (iss >> val) {
@@ -2596,6 +2614,31 @@ static bool StartInputReplay(const std::filesystem::path& path) {
                    [](const ReplayEdramEvent& a, const ReplayEdramEvent& b) { return a.tick < b.tick; });
   std::stable_sort(parsed_cheat.begin(), parsed_cheat.end(),
                    [](const ReplayCheatEvent& a, const ReplayCheatEvent& b) { return a.tick < b.tick; });
+  // Holds: shift every event at or after each hold's tick.
+  std::stable_sort(parsed_holds.begin(), parsed_holds.end(),
+                   [](const ReplayHold& a, const ReplayHold& b) { return a.tick < b.tick; });
+  auto shifted = [&](uint64_t t) {
+    uint64_t add = 0;
+    for (const auto& h : parsed_holds) {
+      if (h.tick <= t) add += h.polls;
+    }
+    return t + add;
+  };
+  uint64_t hold_total = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> holds;
+  for (const auto& h : parsed_holds) {
+    holds.emplace_back(h.tick + hold_total, h.polls);  // where it starts in replay ticks
+    hold_total += h.polls;
+  }
+  if (!parsed_holds.empty()) {
+    for (auto& e : parsed) e.tick = shifted(e.tick);
+    for (auto& e : parsed_menu) e.tick = shifted(e.tick);
+    for (auto& e : parsed_snap) e.tick = shifted(e.tick);
+    for (auto& e : parsed_edram) e.tick = shifted(e.tick);
+    for (auto& e : parsed_cheat) e.tick = shifted(e.tick);
+    if (parsed_exit_tick) parsed_exit_tick = shifted(parsed_exit_tick);
+    if (has_end_tick) parsed_end_tick = shifted(parsed_end_tick);
+  }
   uint64_t end_tick = parsed.empty() ? 0 : (parsed.back().tick + 1);
   if (has_end_tick) {
     end_tick = (std::max)(end_tick, parsed_end_tick);
@@ -2608,6 +2651,8 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   g_play_edram_events = std::move(parsed_edram);
   g_play_cheat_events = std::move(parsed_cheat);
   g_play_cheat_cursor = 0;
+  g_play_holds = std::move(holds);
+  g_play_hold_cursor = 0;
   g_play_exit_tick = parsed_exit_tick;
   g_play_cursor = 0;
   g_play_menu_cursor = 0;
@@ -2625,10 +2670,12 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   g_play_tick.store(0, std::memory_order_relaxed);
   g_play_end_tick.store(end_tick, std::memory_order_relaxed);
   g_play_active.store(true, std::memory_order_relaxed);
-  printf("[INPUT] Replay started (%zu events, %zu menu, %zu snap, %zu cheat, %llu ticks) <- %s\n",
+  printf("[INPUT] Replay started (%zu events, %zu menu, %zu snap, %zu cheat, %zu holds of "
+         "%llu polls in all, %llu ticks) <- %s\n",
          g_play_events.size(), g_play_menu_events.size(), g_play_snap_events.size(),
-         g_play_cheat_events.size(),
-         static_cast<unsigned long long>(end_tick), g_play_path.string().c_str());
+         g_play_cheat_events.size(), g_play_holds.size(),
+         static_cast<unsigned long long>(hold_total), static_cast<unsigned long long>(end_tick),
+         g_play_path.string().c_str());
   fflush(stdout);
   return true;
 }
@@ -2687,6 +2734,14 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
       while (g_play_cheat_cursor < g_play_cheat_events.size() &&
              g_play_cheat_events[g_play_cheat_cursor].tick <= tick) {
         due_cheats.push_back(g_play_cheat_events[g_play_cheat_cursor++]);
+      }
+      while (g_play_hold_cursor < g_play_holds.size() &&
+             g_play_holds[g_play_hold_cursor].first <= tick) {
+        printf("[INPUT] Replay # hold for %llu polls at tick %llu\n",
+               static_cast<unsigned long long>(g_play_holds[g_play_hold_cursor].second),
+               static_cast<unsigned long long>(tick));
+        fflush(stdout);
+        ++g_play_hold_cursor;
       }
       if (g_play_exit_tick > 0 && tick >= g_play_exit_tick) {
         do_exit = true;

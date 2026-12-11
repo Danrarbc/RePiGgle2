@@ -29,6 +29,8 @@ RePiGgle2 keeps its saves, achievements and shader cache in `~/.local/share/repi
 
 `--record_input=<file>` records controller input per input poll; `--replay_input=<file>` plays it back (F6/F7 toggle these in game). RePiGgle2 also records the F1 cheat menu's actions (such as Beat Level Instantly) as `# cheat <tick> <item> <dir>` lines, so a replay repeats them. Replays are open-loop: start them from the same save and settings as the recording, or later inputs land on the wrong screen.
 
+A slower machine (the Pi) spends more input polls on loading screens than the recording did, so later inputs arrive early. A `# hold <tick> <polls>` line, added by hand, makes every event from that tick on come that many polls later, with the controller left as it was (normally released); put holds just before inputs that follow a load or a long animation. Extra waiting on a screen that is waiting for input is harmless, so the same file still replays on a fast machine. Each hold is logged as it is reached.
+
 ## Options
 
 Set as environment variables when starting the game:
