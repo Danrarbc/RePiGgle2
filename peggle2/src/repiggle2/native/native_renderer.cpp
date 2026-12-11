@@ -18,8 +18,14 @@
 //   REPIGGLE2_NATIVE_NO_BC=1     decode DXT5 to RGBA8 on the CPU even when the
 //                                device can sample BC3 (always the case in
 //                                present mode: the SDK's device has BC off)
+//   REPIGGLE2_NATIVE_ETC2        1 (default) transcodes DXT5 to ETC2 where the
+//                                device samples ETC2 but not BC3 (the Pi): a
+//                                quarter of the memory of RGBA8; 0 turns it off
+//   REPIGGLE2_NATIVE_TEXCACHE    folder for transcoded ETC2 textures, or "off"
+//                                (default: see DefaultEtc2CacheDir)
 
 #include "native_renderer.h"
+#include "texture_transcode.h"
 
 #include <chrono>
 
@@ -32,6 +38,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -152,61 +159,6 @@ VkBlendOp XenosBlendOp(uint32_t op) {
   }
 }
 
-// Decodes BC3/DXT5 blocks (as stored: little-endian) into RGBA8 rows.
-void DecodeDxt5(const uint8_t* src, uint32_t src_row_bytes, uint32_t width, uint32_t height,
-                uint8_t* dst, uint32_t dst_row_bytes) {
-  const uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
-  for (uint32_t by = 0; by < bh; ++by) {
-    const uint8_t* block = src + size_t(by) * src_row_bytes;
-    for (uint32_t bx = 0; bx < bw; ++bx, block += 16) {
-      uint8_t a[8];
-      a[0] = block[0];
-      a[1] = block[1];
-      if (a[0] > a[1]) {
-        for (int i = 1; i < 7; ++i) a[i + 1] = uint8_t(((7 - i) * a[0] + i * a[1]) / 7);
-      } else {
-        for (int i = 1; i < 5; ++i) a[i + 1] = uint8_t(((5 - i) * a[0] + i * a[1]) / 5);
-        a[6] = 0;
-        a[7] = 255;
-      }
-      uint64_t abits = 0;
-      for (int i = 0; i < 6; ++i) abits |= uint64_t(block[2 + i]) << (8 * i);
-      const uint16_t c0 = uint16_t(block[8] | (block[9] << 8));
-      const uint16_t c1 = uint16_t(block[10] | (block[11] << 8));
-      uint8_t c[4][3];
-      auto expand = [](uint16_t v, uint8_t* o) {
-        o[0] = uint8_t(((v >> 11) & 31) * 255 / 31);
-        o[1] = uint8_t(((v >> 5) & 63) * 255 / 63);
-        o[2] = uint8_t((v & 31) * 255 / 31);
-      };
-      expand(c0, c[0]);
-      expand(c1, c[1]);
-      for (int k = 0; k < 3; ++k) {  // BC3 colour always uses the 4-colour mode
-        c[2][k] = uint8_t((2 * c[0][k] + c[1][k]) / 3);
-        c[3][k] = uint8_t((c[0][k] + 2 * c[1][k]) / 3);
-      }
-      const uint32_t cbits = uint32_t(block[12]) | (uint32_t(block[13]) << 8) |
-                             (uint32_t(block[14]) << 16) | (uint32_t(block[15]) << 24);
-      for (uint32_t py = 0; py < 4; ++py) {
-        const uint32_t y = by * 4 + py;
-        if (y >= height) break;
-        uint8_t* row = dst + size_t(y) * dst_row_bytes;
-        for (uint32_t px = 0; px < 4; ++px) {
-          const uint32_t x = bx * 4 + px;
-          if (x >= width) break;
-          const uint32_t i = py * 4 + px;
-          const uint8_t* col = c[(cbits >> (2 * i)) & 3];
-          uint8_t* o = row + size_t(x) * 4;
-          o[0] = col[0];
-          o[1] = col[1];
-          o[2] = col[2];
-          o[3] = a[(abits >> (3 * i)) & 7];
-        }
-      }
-    }
-  }
-}
-
 class VulkanRenderer final : public Renderer {
  public:
   bool Init(const ExternalDevice* external);
@@ -246,6 +198,7 @@ class VulkanRenderer final : public Renderer {
   // Resources.
   Image* GetTexture(const TextureDesc& t);
   bool UploadTexture(const TextureDesc& t, TextureEntry& e);
+  bool Etc2Supported();
   bool StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align = 16);
   bool CreateDecodeObjects();
   bool RecordGpuDecode(const TextureDesc& t, Image& im, VkDeviceSize off, VkDeviceSize bytes);
@@ -300,6 +253,11 @@ class VulkanRenderer final : public Renderer {
   // GPU DXT5 decode (compute): used when DXT5 must become RGBA8 and the
   // device can write RGBA8 storage images.
   bool gpu_dxt_ = false;
+  // ETC2: DXT5 transcoded on the CPU (cached on disk) where BC3 isn't sampled.
+  bool etc2_ = false;
+  unsigned etc2_threads_ = 1;
+  std::unique_ptr<Etc2DiskCache> etc2_cache_;
+  const char* last_upload_path_ = "";
   uint64_t texture_bytes_ = 0;  // texel memory of cached textures (not render targets)
   VkDeviceSize storage_align_ = 256, storage_max_range_ = 0;
   VkDescriptorPool decode_pool_ = VK_NULL_HANDLE;
@@ -336,15 +294,25 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
   if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
-  if (!bc_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_CPU_DXT", 0) == 0) {
+  if (!bc_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_ETC2", 1) != 0) {
+    etc2_ = Etc2Supported();
+    if (etc2_) {
+      etc2_cache_ = std::make_unique<Etc2DiskCache>(DefaultEtc2CacheDir());
+      etc2_threads_ = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    }
+  }
+  if (!bc_ && !etc2_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_CPU_DXT", 0) == 0) {
     gpu_dxt_ = CreateDecodeObjects();
   }
+  std::string dxt = bc_ ? "BC3"
+                    : etc2_ ? "transcoded to ETC2, cache " +
+                                  (etc2_cache_->enabled() ? etc2_cache_->dir() : std::string("off"))
+                    : gpu_dxt_ ? "decoded to RGBA8 on the GPU"
+                               : "decoded to RGBA8 on the CPU";
   Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d)",
       external_ ? "present mode: native frames go to the window"
                 : "mirror mode: the SDK still renders the game",
-      dump_every_, half_pixel_ ? 1 : 0,
-      bc_ ? "BC3" : (gpu_dxt_ ? "decoded to RGBA8 on the GPU" : "decoded to RGBA8 on the CPU"),
-      dxt_swap_);
+      dump_every_, half_pixel_ ? 1 : 0, dxt.c_str(), dxt_swap_);
   return true;
 }
 
@@ -976,13 +944,28 @@ bool VulkanRenderer::RecordGpuDecode(const TextureDesc& t, Image& im, VkDeviceSi
   return true;
 }
 
+// Our own device enables textureCompressionETC2 when supported, and so does the
+// SDK's (a RePiGgle2 patch in ui/vulkan/vulkan_device.cpp).
+bool VulkanRenderer::Etc2Supported() {
+  VkPhysicalDeviceFeatures f{};
+  vkGetPhysicalDeviceFeatures(phys_, &f);
+  VkFormatProperties fp{};
+  vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, &fp);
+  const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  return f.textureCompressionETC2 && (fp.optimalTilingFeatures & need) == need;
+}
+
 bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   if (!t.host || !t.width || !t.height) return false;
   VkFormat fmt;
   uint32_t dst_row, rows, src_row;
-  const bool decode = t.format == kFmtDxt45 && !bc_;
+  const bool etc2 = t.format == kFmtDxt45 && !bc_ && etc2_;
+  const bool decode = t.format == kFmtDxt45 && !bc_ && !etc2;
+  last_upload_path_ = etc2 ? "ETC2" : decode ? (gpu_dxt_ ? "GPU decode" : "CPU decode") : "raw";
   if (t.format == kFmtDxt45) {
-    fmt = decode ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC3_UNORM_BLOCK;
+    fmt = etc2 ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+               : decode ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC3_UNORM_BLOCK;
     const uint32_t bw = (t.width + 3) / 4, bh = (t.height + 3) / 4;
     dst_row = bw * 16;
     rows = bh;
@@ -1051,7 +1034,24 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     }
     src = swapped.data();
   }
-  if (decode && !gpu) {
+  if (etc2) {
+    // The key covers only the texels' blocks, not pitch padding.
+    uint64_t hash = 0;
+    for (uint32_t y = 0; y < rows; ++y) {
+      hash = (hash * 0x100000001B3ull) ^ HashTextureData(src + size_t(y) * src_row, dst_row);
+    }
+    if (etc2_cache_->Load(hash, t.width, t.height, dst, bytes)) {
+      last_upload_path_ = "ETC2 from the disk cache";
+    } else {
+      // Transcode into ordinary memory (staging may be write-combined, slow
+      // to read back for the cache file), then copy.
+      std::vector<uint8_t> blocks(bytes);
+      TranscodeDxt5ToEtc2(src, src_row, dst_row / 16, rows, blocks.data(), etc2_threads_);
+      std::memcpy(dst, blocks.data(), bytes);
+      etc2_cache_->Store(hash, t.width, t.height, std::move(blocks));
+      last_upload_path_ = "ETC2 transcoded";
+    }
+  } else if (decode && !gpu) {
     DecodeDxt5(src, src_row, t.width, t.height, dst, t.width * 4);
   } else {
     for (uint32_t y = 0; y < rows; ++y) {
@@ -1128,7 +1128,7 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
       LogOnce("tex-" + std::to_string(key),
               "texture %08X fmt=%u %ux%u pitch=%u uploaded (%s, %.1f ms; %.0f MB of textures)",
               t.address, t.format, t.width, t.height, t.pitch_texels,
-              t.format != kFmtDxt45 || bc_ ? "raw" : (gpu_dxt_ ? "GPU decode" : "CPU decode"), ms,
+              last_upload_path_, ms,
               double(texture_bytes_) / (1024.0 * 1024.0));
     }
   }

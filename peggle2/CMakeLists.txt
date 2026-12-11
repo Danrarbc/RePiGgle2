@@ -77,7 +77,18 @@ if(REPIGGLE2_NATIVE)
         src/repiggle2/native/native_renderer.cpp
         src/repiggle2/native/native_hooks.cpp
         src/repiggle2/native/native_present.cpp
+        src/repiggle2/native/texture_transcode.cpp
         ${REPIGGLE2_SHADER_HEADERS})
+    # etcpak's ETC2 encoder (BSD-3-Clause), for GPUs without BC support.
+    add_library(repiggle2_etcpak STATIC
+        src/repiggle2/third_party/etcpak/ProcessRGB.cpp
+        src/repiggle2/third_party/etcpak/Tables.cpp
+        src/repiggle2/third_party/etcpak/Dither.cpp)
+    # Optimized even in debug builds: it transcodes whole atlases at load time.
+    if(NOT MSVC)
+        target_compile_options(repiggle2_etcpak PRIVATE -O2 -w)
+    endif()
+    set_target_properties(repiggle2_etcpak PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
 if(APPLE AND IOS)
@@ -325,7 +336,7 @@ endif()
 target_include_directories(peggle2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(REPIGGLE2_NATIVE)
     target_include_directories(peggle2 PRIVATE "${REPIGGLE2_SHADER_OUT}")
-    target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan ${CMAKE_DL_LIBS})
+    target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan repiggle2_etcpak ${CMAKE_DL_LIBS})
     # native_present.cpp includes the SDK's Vulkan presenter headers, which
     # need renderdoc_app.h.
     if(TARGET rex::renderdoc)

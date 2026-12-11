@@ -19,6 +19,8 @@ Early work. Nothing here is faster than upstream yet. See [docs/PLAN.md](docs/PL
 
 Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and `peggle2/CMakePresets.json`. The native renderer will be a build option (the SDK GPU path stays available as a fallback).
 
+ETC2 textures in present mode need one line in the SDK, so that its Vulkan device enables the feature: in `src/ui/vulkan/vulkan_device.cpp`, after `XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)`, add `enabled_features.textureCompressionETC2 = supported_features.textureCompressionETC2;`. Without it the renderer would use ETC2 on a device that hasn't enabled it.
+
 ## Save data
 
 RePiGgle2 keeps its saves, achievements and shader cache in `~/.local/share/repiggle2` (or `$XDG_DATA_HOME/repiggle2`), separate from the main recomp's `peggle2` folder, so the two don't overwrite each other's progress. To carry progress over, copy the contents of `~/.local/share/peggle2` into `~/.local/share/repiggle2` while neither game is running. `--user_data_root=<path>` points it somewhere else, which is handy for input-replay tests that need a fixed starting save.
@@ -39,6 +41,8 @@ Set as environment variables when starting the game:
 | `REPIGGLE2_NATIVE_OFF=1` | Native-renderer builds only: don't start the native renderer at all, so only the SDK draws (for comparing the two). Without this or `REPIGGLE2_NATIVE_PRESENT=1`, the native renderer runs in mirror mode alongside the SDK on its own GPU device. |
 | `REPIGGLE2_NATIVE_DUMP_EVERY=N` | Native-renderer builds only: write the native renderer's frame as `repiggle2_native-fNNNNNN.ppm` every N frames (default 0 = off; at most 40 files per run). Each dump stalls the frame it is taken on, so leave it off when measuring. |
 | `REPIGGLE2_NATIVE_CPU_DXT=1` | Native-renderer builds only: decode DXT5 textures on the CPU instead of with the GPU compute shader (the default whenever DXT5 has to become RGBA8, as in present mode). For comparison and debugging. |
+| `REPIGGLE2_NATIVE_ETC2=0` | Native-renderer builds only: don't transcode DXT5 textures to ETC2. ETC2 is the default where the GPU samples ETC2 but not BC3 (the Pi's V3D): a quarter of the memory of RGBA8. Each texture is transcoded once and kept on disk (see the next row). |
+| `REPIGGLE2_NATIVE_TEXCACHE=<folder>` or `off` | Native-renderer builds only: where transcoded ETC2 textures are kept. Default: `$RECOMPLAUNCHER_DATA/cache/etc2` (on the Pi, `RePiGgle2/data/cache/etc2`), else `~/.cache/repiggle2/etc2`. Safe to delete; textures are transcoded again as needed. |
 | `REPIGGLE2_NATIVE_HALF_PIXEL=0` | Native-renderer builds only: turn off the half-pixel shift. |
 | `REPIGGLE2_NATIVE_NO_BC=1` | Native-renderer builds only: decode DXT5 textures on the CPU even where the GPU could use them directly (present mode always decodes). |
 | `REPIGGLE2_NATIVE_DXT_SWAP=1` or `2` | Native-renderer builds only: byteswap DXT5 texture data in 16-bit or 32-bit units, in case colours come out scrambled. |
@@ -52,4 +56,5 @@ RePiGgle2 started from Peggle 2 Recomp at its `linux-build-fixes` branch (Linux 
 
 - [Peggle 2 Recomp](https://github.com/Goaisim/Peggle-2-Recomp) by Goaisim.
 - [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay, and the [Xenia](https://xenia.jp) project by Ben Vanik and contributors.
+- [etcpak](https://github.com/wolfpld/etcpak) by Bartosz Taudul (BSD-3-Clause), for the ETC2 encoder in `peggle2/src/repiggle2/third_party/etcpak`.
 - Released under the [MIT License](LICENSE). Code from GPL projects (for example Unleashed Recompiled) must not be copied in.
