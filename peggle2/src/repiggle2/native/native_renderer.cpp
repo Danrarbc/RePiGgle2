@@ -40,9 +40,10 @@
 //                                uses is the same as last time; 0 turns it off
 //   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
 //                                N frames (default 300; 0 = off)
-//   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
+//   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/8 of
 //                                RAM); textures not drawn recently are freed
-//                                past it, and any unused for 1800 frames
+//                                past it, and ones unused for 1800 frames
+//                                while over 3/4 of it
 
 #include "native_renderer.h"
 #include "texture_transcode.h"
@@ -510,7 +511,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     const uint64_t ram = pages > 0 && page > 0 ? uint64_t(pages) * uint64_t(page) : (2ull << 30);
     const int mb = EnvInt("REPIGGLE2_NATIVE_TEX_BUDGET_MB", 0);
-    texture_budget_ = mb > 0 ? uint64_t(mb) << 20 : std::max<uint64_t>(ram / 16, 64ull << 20);
+    texture_budget_ = mb > 0 ? uint64_t(mb) << 20 : std::max<uint64_t>(ram / 8, 64ull << 20);
   }
   if (!bc_ && !etc2_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_CPU_DXT", 0) == 0) {
     gpu_dxt_ = CreateDecodeObjects();
@@ -2270,12 +2271,21 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
     // After ++frame_, nothing has been drawn with the new frame number yet,
     // but this frame's command buffer may still be open: only textures last
     // drawn two or more frames ago are safe here.
+    // Textures unused for 1800 frames are freed only while textures fill
+    // more than 3/4 of the budget, least recently drawn first. Freeing them
+    // regardless dropped atlases the game shows in every level (likely the
+    // master's), which it then needed again mid-level: 100-200 ms re-uploads.
     constexpr uint64_t kIdleFrames = 1800;
-    for (auto it = textures_.begin(); it != textures_.end();) {
-      auto cur = it++;
-      if (cur->second.image.image && cur->second.used_frame + kIdleFrames < frame_) {
-        EvictTexture(cur, "unused for 1800 frames");
+    while (texture_bytes_ > texture_budget_ / 4 * 3) {
+      auto victim = textures_.end();
+      for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+        if (it->second.image.image && it->second.used_frame + kIdleFrames < frame_ &&
+            (victim == textures_.end() || it->second.used_frame < victim->second.used_frame)) {
+          victim = it;
+        }
       }
+      if (victim == textures_.end()) break;
+      EvictTexture(victim, "unused for 1800 frames");
     }
   }
   const bool dump = dump_every_ > 0 && dumps_written_ < kMaxDumps && front_address_ &&
