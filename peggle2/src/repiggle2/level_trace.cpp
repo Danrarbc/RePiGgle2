@@ -120,16 +120,18 @@ TRACE_HOOK(sub_821AFF98, "LoadLevelFile(sub_821AFF98)", {
 // which loads the entry at S+476.
 extern "C" REX_FUNC(sub_822996E0) {
   REX_FUNC_PROLOGUE();
-  static const repiggle2::bench::ScreenLayout kLayout{"822996E0", 504, 1028, 476};
+  static const repiggle2::bench::ScreenLayout kLayout{"822996E0", 504, 1028, 476, 0, 0};
   repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base, kLayout);
   __imp__sub_822996E0(ctx, base);
 }
 
-// Request byte S+60, flags object S+56; restarts by reloading GameRules+988
-// (through sub_8219F5A0).
+// Request byte S+60, flags object S+56; its restart (flag +17) only resets
+// the board. The level is loaded in state 2 of its state machine (S+36),
+// which reloads GameRules+988 through S+68's method 20 (sub_8219F5A0), so
+// the benchmark sets that state.
 extern "C" REX_FUNC(sub_8228F120) {
   REX_FUNC_PROLOGUE();
-  static const repiggle2::bench::ScreenLayout kLayout{"8228F120", 60, 56, 0};
+  static const repiggle2::bench::ScreenLayout kLayout{"8228F120", 60, 56, 0, 36, 2};
   repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base, kLayout);
   __imp__sub_8228F120(ctx, base);
 }

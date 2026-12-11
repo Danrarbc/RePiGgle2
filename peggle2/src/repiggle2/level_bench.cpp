@@ -63,6 +63,9 @@ uint64_t g_restart_ms = 0;  // when Restart was chosen
 uint64_t g_last_fire_ms = 0;
 std::atomic<uint16_t> g_pad{0};
 std::atomic<int> g_pad_polls{0};
+uint32_t g_screen = 0;        // gameplay screen the last load was asked of
+uint32_t g_state_offset = 0;  // its state word (0: none), logged while waiting
+uint64_t g_last_state_log_ms = 0;
 std::atomic<bool> g_stop_replay{false};
 std::atomic<int> g_exit_code{-1};
 std::atomic<bool> g_load_seen{false};
@@ -259,25 +262,36 @@ void OnGameScreenUpdate(uint32_t screen, uint8_t* base, const ScreenLayout& layo
   if (!Enabled()) return;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_stage != Stage::kRequest || g_next >= g_end) return;
-  const uint32_t flags = Load32(base, screen + layout.flags);
-  if (flags < 0x40000000u || flags >= 0x50000000u) {
-    std::fprintf(stderr, "[RP2-BENCH] gameplay screen %08X: no request object (%08X)\n", screen, flags);
-    return;
-  }
-  if (base[screen + layout.pending]) return;  // the game has a request of its own pending
   const Level& l = g_levels[g_next];
+  char how[64];
+  if (layout.state) {
+    const uint32_t was = Load32(base, screen + layout.state);
+    if (base[screen + layout.pending]) return;  // the game has a request of its own pending
+    Store32(base, screen + layout.state, layout.load_state);
+    std::snprintf(how, sizeof how, "state %u -> %u", was, layout.load_state);
+  } else {
+    const uint32_t flags = Load32(base, screen + layout.flags);
+    if (flags < 0x40000000u || flags >= 0x50000000u) {
+      std::fprintf(stderr, "[RP2-BENCH] gameplay screen %08X: no request object (%08X)\n", screen, flags);
+      return;
+    }
+    if (base[screen + layout.pending]) return;
+    if (layout.entry) Store32(base, screen + layout.entry, l.entry);
+    base[flags + kFlagRestart] = 1;
+    base[screen + layout.pending] = 1;
+    std::snprintf(how, sizeof how, "restart request");
+  }
   g_current = int(g_next);
   ++g_next;
-  // Screens that restart from an entry of their own get it here; the rest
-  // reload GameRules+988, which the loader hook swaps.
-  if (layout.entry) Store32(base, screen + layout.entry, l.entry);
-  base[flags + kFlagRestart] = 1;
-  base[screen + layout.pending] = 1;
   g_load_seen.store(false);
   g_restart_ms = NowMs();
+  g_last_state_log_ms = g_restart_ms;
+  g_base = base;
   Enter(Stage::kAwaitReload, g_restart_ms);
-  std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: restart requested (%s screen %08X)\n", g_current,
-               g_levels.size(), l.file.c_str(), layout.name, screen);
+  g_screen = screen;
+  g_state_offset = layout.state;
+  std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: %s (%s screen %08X)\n", g_current,
+               g_levels.size(), l.file.c_str(), how, layout.name, screen);
   std::fflush(stderr);
 }
 
@@ -358,6 +372,17 @@ void Tick(uint64_t now) {
         Enter(Stage::kSettle, now);
       } else if (in_stage > 20000) {
         Finish(4, "the restart request didn't reach the level loader");
+      } else if (now - g_last_state_log_ms >= 2000) {
+        g_last_state_log_ms = now;
+        if (g_state_offset && g_base) {
+          std::fprintf(stderr, "[RP2-BENCH] waiting for the load: screen state %u\n",
+                       Load32(g_base, g_screen + g_state_offset));
+        }
+        if (in_stage >= 4000 && in_stage < 6000) {
+          char name[32];
+          std::snprintf(name, sizeof name, "wait-%03d", g_current);
+          Shot(name);
+        }
       }
       break;
 

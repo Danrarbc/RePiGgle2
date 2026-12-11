@@ -33,14 +33,18 @@ bool Finished(int* exit_code);
 // may swap the level entry at this+988 before the load.
 void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
 void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result);
-// Where a gameplay screen class keeps its restart request: the pending byte,
-// the request flags object (byte +17: restart) and, if it restarts from an
-// entry of its own, that entry (0: it reloads GameRules+988).
+// How to make a gameplay screen class load another level. Either a restart
+// request (pending byte, request flags object with byte +17: restart, and
+// the entry the restart loads), or, with state set, putting its state
+// machine (a word at that offset) into load_state, which reloads
+// GameRules+988 (the loader hook swaps it).
 struct ScreenLayout {
   const char* name;
   uint32_t pending;
   uint32_t flags;
   uint32_t entry;
+  uint32_t state;
+  uint32_t load_state;
 };
 // From the hooks on the gameplay screens' updates (this = screen), before
 // they run: may post a restart request with the next level.
