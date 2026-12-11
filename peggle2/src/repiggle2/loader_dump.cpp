@@ -124,6 +124,39 @@ void WriteVector(FILE* f, const char* label, uint32_t at) {
   std::fprintf(f, "\n");
 }
 
+
+bool LooksLikeHeap(uint32_t v) { return v >= 0x30000000u && v < 0x50000000u && (v & 3) == 0; }
+
+// An in-flight request: its bytes, vtable entries, and the heap objects it
+// points to (one level).
+void WriteRequest(FILE* f, uint32_t obj) {
+  const uint32_t vt = R32(obj);
+  std::fprintf(f, "  request %08X vtable=%08X entries:", obj, vt);
+  for (uint32_t i = 0; i < 12; ++i) std::fprintf(f, " %08X", R32(vt + 4 * i));
+  std::fprintf(f, "\n");
+  HexDump(f, "request bytes", obj, 192);
+  uint32_t shown = 0;
+  for (uint32_t off = 4; off < 192 && shown < 10; off += 4) {
+    const uint32_t v = R32(obj + off);
+    if (!LooksLikeHeap(v) || v == obj) continue;
+    char label[48];
+    std::snprintf(label, sizeof(label), "request+%X ->", off);
+    HexDump(f, label, v, 64);
+    std::fprintf(f, "    (as vtable? first entries: %08X %08X %08X)\n", R32(R32(v)),
+                 R32(R32(v) + 4), R32(R32(v) + 8));
+    ++shown;
+  }
+}
+
+void WriteRequests(FILE* f, const char* label, uint32_t at) {
+  uint32_t b = R32(at), e = R32(at + 4);
+  if (e < b || e - b > 4 * 64) return;
+  for (uint32_t p = b, n = 0; p < e && n < 6; p += 4, ++n) {
+    std::fprintf(f, " %s[%u]:\n", label, n);
+    WriteRequest(f, R32(p));
+  }
+}
+
 }  // namespace
 
 void WriteLoaderState(FILE* f, uint32_t cs_address, uint32_t resource_id) {
@@ -143,6 +176,8 @@ void WriteLoaderState(FILE* f, uint32_t cs_address, uint32_t resource_id) {
   WriteVector(f, "+72", loader + 72);
   WriteVector(f, "+84", loader + 84);
   WriteVector(f, "+100", loader + 100);
+  WriteRequests(f, "pending (+84)", loader + 84);
+  WriteRequests(f, "in flight (+100)", loader + 100);
 
   const uint32_t items = R32(loader + 60);
   if (resource_id & 0x10000000u) {
