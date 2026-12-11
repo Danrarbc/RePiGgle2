@@ -1,6 +1,6 @@
 RePiGgle2 - Peggle 2 with a native Vulkan renderer, Batocera build for Raspberry Pi 4 (aarch64)
 ==============================================================================================
-Unofficial test build of RePiGgle2 (https://github.com/Danrarbc/RePiGgle2), a fork of
+Unofficial build of RePiGgle2 (https://github.com/Danrarbc/RePiGgle2), a fork of
 https://github.com/Goaisim/Peggle-2-Recomp. No game data included.
 
 RePiGgle2 draws the game with its own small Vulkan renderer instead of the SDK's
@@ -28,7 +28,7 @@ RENDERER OPTIONS (data/repiggle2.env)
  REPIGGLE2_NATIVE_PRESENT=0 + NATIVE_OFF=1  SDK renderer only, as in the plain port
  REPIGGLE2_NATIVE_ETC2=0                    don't convert textures to ETC2 (uses 4x the memory)
  REPIGGLE2_NATIVE_CPU_DXT=1                 with ETC2 off: decode textures on the CPU (comparison)
- REPIGGLE2_NATIVE_TEX_BUDGET_MB=N           texture memory to keep (default 1/16 of RAM, ~115 MB)
+ REPIGGLE2_NATIVE_TEX_BUDGET_MB=N           texture memory to keep (default 1/8 of RAM, ~230 MB)
 
 TEXTURE CACHE
  Textures are converted to ETC2 (which the Pi's GPU reads directly) when they are
@@ -36,20 +36,11 @@ TEXTURE CACHE
  data/cache/etc2/ instead, but reading them back from an SD card is slower than
  converting again, so it is off. data/cache/etc2/ from earlier builds can be deleted.
 
-REPLAY TEST (repeatable runs; included)
- data/test2-auto.rec is a recorded run: menus, a level cleared with the
- instant-win cheat, Fever and a character video; it quits by itself after
- about 2 m 40 s. data/replay-save/ holds the save it was recorded from (the
- same save is also your starting save in data/).
- 1. Run the game once normally (this creates data/repiggle2.env).
- 2. In data/repiggle2.env set RP2_REPLAY="test2-auto.rec" and launch. Hands off.
-    Before every replay the launcher copies data/replay-save/* over the live
-    save, so each run starts identically.
- 3. Set RP2_REPLAY="" to play normally again.
- To compare renderers, run the replay once with the defaults and once with
- REPIGGLE2_NATIVE_PRESENT=0 and REPIGGLE2_NATIVE_OFF=1, keeping the log of each.
- A replay drifts if the game reaches a screen after a different number of
- input polls than when it was recorded.
+REPLAY TEST (repeatable runs)
+ Set RP2_REPLAY="<file>.rec" in data/repiggle2.env to replay a recorded input
+ file from data/ instead of playing; before each replay the launcher copies
+ data/replay-save/* over the live save, so every run starts the same. Set
+ RP2_REPLAY="" to play normally. See the project README for recording.
 
 UPSCALING: bilinear (present_effect in peggle2.toml). For no scaling at all, set
 Batocera's video output to 1280x720.

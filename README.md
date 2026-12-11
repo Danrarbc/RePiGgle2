@@ -8,20 +8,54 @@ The upstream recomp already runs on a 2 GB Pi 4 under Batocera, but it is GPU-bo
 
 ## Status
 
-Early work. Nothing here is faster than upstream yet. See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/SCOPING.md](docs/SCOPING.md) for the measurements behind them.
+**Playable on a 2 GB Raspberry Pi 4 under Batocera**, with the native renderer drawing every frame.
 
 | Target | State |
 |---|---|
-| Linux x86-64 (development and testing) | Runs at 60 fps with the SDK GPU path |
-| Raspberry Pi 4 (Batocera, ARM64) | Runs with the SDK GPU path; too slow to play |
+| Raspberry Pi 4, 2 GB (Batocera, ARM64) | Playable. A benchmark of all 96 levels averaged 36 fps; level loads take 1.1–1.8 s; about 500 MB of RAM stays free, no swap. Controller, Duel with two controllers, and the F1 menu on the controller all work. |
+| Linux x86-64 (development and testing) | Runs at 60 fps; not packaged |
+
+Known limits: some heavy levels drop below 40 fps, and occasional single-frame hitches of 100–250 ms remain (on the presentation side, not the game thread). See [docs/PLAN.md](docs/PLAN.md) and [docs/SCOPING.md](docs/SCOPING.md) for the background.
+
+## Installing on Batocera (Raspberry Pi 4)
+
+1. Download `RePiGgle2-Batocera-Pi4-aarch64-<version>.zip` from [Releases](https://github.com/Danrarbc/RePiGgle2/releases), or build it (below).
+2. Copy `RePiGgle2.sh`, `RePiGgle2.sh.keys` and the `RePiGgle2/` folder to `/userdata/roms/ports/`.
+3. Put your own Xbox 360 *Peggle 2* (title `58411436`) in `/userdata/roms/ports/RePiGgle2/game/`: an extracted folder with `default.xex`, a `.iso`, or the XBLA STFS file.
+4. Update the games list in EmulationStation and start **RePiGgle2** from Ports.
+
+Settings, saves and logs go to `RePiGgle2/data/`, created on first run from `RePiGgle2/defaults/`. Updating means replacing everything except `data/` and `game/`. More detail is in [port/batocera-pi4/RePiGgle2/README-Batocera.txt](port/batocera-pi4/RePiGgle2/README-Batocera.txt), which ships in the zip.
+
+### Controls
+
+| Input | Action |
+|---|---|
+| Controller | Plays as on the Xbox 360 |
+| Select (press and release) | Opens and closes the settings menu: D-pad moves, A or Left/Right changes, B goes back. Select held with another button does nothing, so Batocera hotkey chords don't open it |
+| Hotkey + Start | Quits to EmulationStation |
+| Second controller | Joins Duel as Player 2 (controllers 2–4 are named Player 2–4) |
+| F1 (keyboard) | Settings menu |
+
+Bluetooth controllers that pose as an Xbox 360 pad (8BitDo in X-input mode) need `SDL_JOYSTICK_HIDAPI=0`, which the default `repiggle2.env` sets: SDL's own HID driver claims them but reads no buttons.
 
 ## Building
 
-Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and `peggle2/CMakePresets.json`. The native renderer will be a build option (the SDK GPU path stays available as a fallback).
+The Batocera package is cross-built on an x86-64 **Ubuntu 24.04** host:
 
-ETC2 textures in present mode need one line in the SDK, so that its Vulkan device enables the feature: in `src/ui/vulkan/vulkan_device.cpp`, after `XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)`, add `enabled_features.textureCompressionETC2 = supported_features.textureCompressionETC2;`. Without it the renderer would use ETC2 on a device that hasn't enabled it.
+```sh
+tools/build-batocera-pi4.sh            # work files go to ./build-pi4
+```
 
-Games packaged as an STFS/SVOD container (`LIVE`/`CON`, e.g. Games on Demand) also need a fix in the SDK's `src/filesystem/devices/stfs_container_file.cpp`: `StfsContainerFile::ReadSync` seeks the container's shared `FILE*` and then calls `fread`, so two guest threads reading at once (the resource loader and an audio stream, say) can each read from the other's position and get another file's bytes with a success status. On the Pi's SD card this happens often enough to corrupt loads: the level-load hangs and the random SIGSEGV/SIGBUS crashes. RePiGgle2's builds read with `pread()` at the record's offset instead (a mutex around seek + read on other systems).
+It fetches the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) at the pinned commit `f5337cdc`, applies [sdk-patches/rexglue-sdk-f5337cdc.patch](sdk-patches/rexglue-sdk-f5337cdc.patch), builds and installs the SDK, builds the game with the native renderer (`-DREPIGGLE2_NATIVE=ON`), and zips the package into the work folder. The toolchain file is [port/batocera-pi4/aarch64-pi4.cmake](port/batocera-pi4/aarch64-pi4.cmake); the packages it needs are listed in [port/batocera-pi4/README.md](port/batocera-pi4/README.md).
+
+The SDK patch carries every SDK change the Pi build depends on, including:
+
+- reading STFS/SVOD containers with `pread()`, so two guest threads reading at once no longer get each other's bytes (this caused the level-load hangs and random crashes on the Pi's SD card);
+- enabling the Vulkan device's ETC2 feature, which the native renderer's textures use;
+- a placeholder for the SDK's 512 MiB GPU-side shared memory buffer, which the native renderer doesn't need;
+- creating XMA audio codec contexts on first use, plus threading, presenter and app fixes.
+
+For Linux x86-64, build as upstream does (see the Linux notes in [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) and `peggle2/CMakePresets.json`), with the patched SDK and `-DREPIGGLE2_NATIVE=ON`.
 
 ## Save data
 
@@ -59,11 +93,12 @@ Set as environment variables when starting the game:
 
 ## Relationship to upstream
 
-RePiGgle2 started from Peggle 2 Recomp at its `linux-build-fixes` branch (Linux build fixes, mouse and keyboard input), with full history kept. Fixes that aren't Pi-specific are meant to go back upstream. Upstream's Windows and iOS CI workflows are kept but only run when started by hand, so this repo doesn't publish Peggle 2 Recomp releases.
+RePiGgle2 started from Peggle 2 Recomp at its `linux-build-fixes` branch (Linux build fixes, mouse and keyboard input), with full history kept. Fixes that aren't Pi-specific are meant to go back upstream. Upstream's Windows and iOS CI workflows are kept but only run when started by hand; this repo's releases are the Batocera Pi 4 packages.
 
 ## Credits and license
 
 - [Peggle 2 Recomp](https://github.com/Goaisim/Peggle-2-Recomp) by Goaisim.
 - [ReXGlue](https://github.com/rexglue/rexglue-sdk) by Tom Clay, and the [Xenia](https://xenia.jp) project by Ben Vanik and contributors.
 - [etcpak](https://github.com/wolfpld/etcpak) by Bartosz Taudul (BSD-3-Clause), for the ETC2 encoder in `peggle2/src/repiggle2/third_party/etcpak`.
+- The ReXGlue SDK changes in `sdk-patches/` are under the SDK's BSD-3-Clause license.
 - Released under the [MIT License](LICENSE). Code from GPL projects (for example Unleashed Recompiled) must not be copied in.
