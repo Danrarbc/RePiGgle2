@@ -27,6 +27,8 @@
 //   REPIGGLE2_NATIVE_TEXCACHE    keep transcoded ETC2 textures on disk: a folder,
 //                                or "on" for the default one (default off: see
 //                                DefaultEtc2CacheDir)
+//   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
+//                                N frames (default 300; 0 = off)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
 //                                RAM); textures not drawn recently are freed
 //                                past it, and any unused for 1800 frames
@@ -245,6 +247,7 @@ class VulkanRenderer final : public Renderer {
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkDescriptorPool decode_pool = VK_NULL_HANDLE;
     bool pending = false;          // submitted, fence not yet waited on
+    VkQueryPool timestamps = VK_NULL_HANDLE;  // [0] start, [1] end of the command buffer
     std::vector<Range> staging;    // ring memory its commands read
     std::vector<Range> vertices;
   };
@@ -262,6 +265,13 @@ class VulkanRenderer final : public Renderer {
   // Statistics, logged every kStatsFrames frames.
   uint64_t stat_passes_ = 0, stat_draws_ = 0, stat_submits_ = 0, stat_waits_ = 0;
   double stat_wait_ms_ = 0.0;
+  double stat_gpu_ms_ = 0.0;      // GPU time of our command buffers (timestamps)
+  uint64_t stat_gpu_samples_ = 0;
+  double stat_upload_ms_ = 0.0;   // CPU time in texture uploads
+  uint64_t stat_uploads_ = 0, stat_upload_bytes_ = 0;
+  int stats_frames_ = 300;
+  float timestamp_period_ns_ = 0.0f;  // 0: no timestamps
+  uint64_t timestamp_mask_ = ~0ull;
   std::chrono::steady_clock::time_point stat_t0_ = std::chrono::steady_clock::now();
 
   VkSampler sampler_ = VK_NULL_HANDLE;
@@ -341,6 +351,20 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
     return false;
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
+  stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 300);
+  {
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(phys_, &props);
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(phys_, &n, qf.data());
+    const uint32_t bits = queue_family_ < n ? qf[queue_family_].timestampValidBits : 0;
+    if (bits && props.limits.timestampPeriod > 0.0f) {
+      timestamp_period_ns_ = props.limits.timestampPeriod;
+      timestamp_mask_ = bits >= 64 ? ~0ull : ((1ull << bits) - 1);
+    }
+  }
   if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
   if (!bc_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_ETC2", 1) != 0) {
     etc2_ = Etc2Supported();
@@ -587,7 +611,14 @@ bool VulkanRenderer::CreateFrameResources() {
   dpi.maxSets = kMaxSetsPerFrame;
   dpi.poolSizeCount = 1;
   dpi.pPoolSizes = &ps;
+  VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+  qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+  qci.queryCount = 2;
   for (Slot& sl : slots_) {
+    if (timestamp_period_ns_ > 0.0f &&
+        vkCreateQueryPool(device_, &qci, nullptr, &sl.timestamps) != VK_SUCCESS) {
+      sl.timestamps = VK_NULL_HANDLE;
+    }
     if (vkAllocateCommandBuffers(device_, &cai, &sl.cmd) != VK_SUCCESS ||
         vkCreateFence(device_, &fci, nullptr, &sl.fence) != VK_SUCCESS ||
         vkCreateDescriptorPool(device_, &dpi, nullptr, &sl.desc_pool) != VK_SUCCESS) {
@@ -796,6 +827,10 @@ void VulkanRenderer::BeginCmd() {
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd_, &bi);
+  if (VkQueryPool q = slots_[cur_].timestamps) {
+    vkCmdResetQueryPool(cmd_, q, 0, 2);
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
+  }
   cmd_open_ = true;
 }
 
@@ -815,6 +850,9 @@ void VulkanRenderer::Submit(bool dump) {
                              readback_.buffer, 1, &r);
       Transition(*front, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
+  }
+  if (VkQueryPool q = slots_[cur_].timestamps) {
+    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 1);
   }
   vkEndCommandBuffer(cmd_);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -869,6 +907,15 @@ void VulkanRenderer::WaitSlot(int i) {
   stat_wait_ms_ +=
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   ++stat_waits_;
+  if (sl.timestamps) {
+    uint64_t ts[2] = {};
+    if (vkGetQueryPoolResults(device_, sl.timestamps, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      const uint64_t ticks = (ts[1] - ts[0]) & timestamp_mask_;
+      stat_gpu_ms_ += double(ticks) * timestamp_period_ns_ * 1e-6;
+      ++stat_gpu_samples_;
+    }
+  }
   vkResetFences(device_, 1, &sl.fence);
   vkResetCommandBuffer(sl.cmd, 0);
   vkResetDescriptorPool(device_, sl.desc_pool, 0);
@@ -1304,7 +1351,12 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
     e.address = t.address;
     e.data_bytes = uint32_t(data_bytes);
     e_key_ = key;
-    if (!UploadTexture(t, e)) return &white_;
+    const bool uploaded = UploadTexture(t, e);
+    stat_upload_ms_ +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++stat_uploads_;
+    stat_upload_bytes_ += data_bytes;
+    if (!uploaded) return &white_;
     e.content_hash = sample_hash();
     e.uploaded_frame = frame_;
     if (!t.volatile_data) {
@@ -1625,17 +1677,22 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
                     (frame_ % uint64_t(dump_every_)) == 0;
   if (target) RecordPresent(*target);
   if (cmd_open_) Submit(dump);
-  constexpr uint64_t kStatsFrames = 300;
-  if (frame_ % kStatsFrames == 0) {
+  if (stats_frames_ > 0 && frame_ % uint64_t(stats_frames_) == 0) {
     const auto now = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(now - stat_t0_).count();
-    const double n = double(kStatsFrames);
+    const double n = double(stats_frames_);
+    // GPU ms is per submit, measured from the first to the last command of
+    // our command buffers (not the SDK's paint); the rest are per frame.
     Log("frames %llu: %.1f fps; per frame %.1f draws, %.1f passes, %.2f submits, "
-        "%.2f ms waiting for the GPU (%.2f waits)",
+        "GPU %.2f ms, waiting for it %.2f ms; %.2f uploads, %.0f KB, %.2f ms CPU",
         static_cast<unsigned long long>(frame_), secs > 0 ? n / secs : 0.0, stat_draws_ / n,
-        stat_passes_ / n, stat_submits_ / n, stat_wait_ms_ / n, stat_waits_ / n);
+        stat_passes_ / n, stat_submits_ / n,
+        stat_gpu_samples_ ? stat_gpu_ms_ / double(stat_gpu_samples_) * (stat_submits_ / n) : 0.0,
+        stat_wait_ms_ / n, stat_uploads_ / n, stat_upload_bytes_ / n / 1024.0,
+        stat_upload_ms_ / n);
     stat_draws_ = stat_passes_ = stat_submits_ = stat_waits_ = 0;
-    stat_wait_ms_ = 0.0;
+    stat_gpu_samples_ = stat_uploads_ = stat_upload_bytes_ = 0;
+    stat_wait_ms_ = stat_gpu_ms_ = stat_upload_ms_ = 0.0;
     stat_t0_ = now;
   }
 }
