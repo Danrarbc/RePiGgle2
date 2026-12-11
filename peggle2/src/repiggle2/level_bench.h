@@ -9,7 +9,8 @@
 //
 //   REPIGGLE2_BENCH_START   first level index (default 0)
 //   REPIGGLE2_BENCH_COUNT   levels to run (default all)
-//   REPIGGLE2_BENCH_FILTER  only level files containing this text
+//   REPIGGLE2_BENCH_FILTER  only level files containing this text, or a
+//                           comma-separated list of exact names (a.lvl,b.lvl)
 //   REPIGGLE2_BENCH_SWEEP   1: aim each shot at the next of a fixed list of
 //                           angles (default: fire where the cannon points)
 //   REPIGGLE2_BENCH_SHOTS   folder for one screenshot per level, taken 5 s in

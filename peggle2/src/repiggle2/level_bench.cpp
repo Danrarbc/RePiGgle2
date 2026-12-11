@@ -127,6 +127,22 @@ bool IsEntry(uint8_t* base, uint32_t p, std::string* name) {
   return ReadName(base, p + kNameOffset, name);
 }
 
+// REPIGGLE2_BENCH_FILTER: either text the file name must contain, or a
+// comma-separated list of exact file names ("a.lvl,b.lvl").
+bool MatchesFilter(const std::string& file) {
+  if (g_filter.find(',') == std::string::npos && g_filter.find(".lvl") == std::string::npos) {
+    return file.find(g_filter) != std::string::npos;
+  }
+  size_t pos = 0;
+  while (pos <= g_filter.size()) {
+    size_t comma = g_filter.find(',', pos);
+    if (comma == std::string::npos) comma = g_filter.size();
+    if (g_filter.compare(pos, comma - pos, file) == 0) return true;
+    pos = comma + 1;
+  }
+  return false;
+}
+
 // Any printable MSVC std::string (for log lines).
 std::string ReadText(uint8_t* base, uint32_t s) {
   const uint32_t size = Load32(base, s + 16), cap = Load32(base, s + 20);
@@ -170,7 +186,7 @@ void FindLevels(uint8_t* base, uint32_t known) {
                known, refs, best_first);
   size_t repeats = 0;
   for (const Level& l : found) {
-    if (!g_filter.empty() && l.file.find(g_filter) == std::string::npos) continue;
+    if (!g_filter.empty() && !MatchesFilter(l.file)) continue;
     bool seen = false;
     for (const Level& k : g_levels) seen = seen || k.file == l.file;
     if (seen) {

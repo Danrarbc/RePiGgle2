@@ -7,6 +7,8 @@
 
 #include "thread_dump.h"
 
+#include "io_trace.h"
+
 #if defined(__linux__)
 
 #include <dirent.h>
@@ -311,6 +313,147 @@ void RunProfiler(std::string out_path, int start_s, int dur_s) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// Stall watcher, REPIGGLE2_STALL_MS=N (e.g. 100). Samples the same threads as
+// the profiler every 10 ms and keeps the last two seconds. When no frame has
+// been presented for more than N ms, it writes a report once frames resume:
+// how long the gap was, each thread's commonest stacks during it, and the
+// file system calls made in it. Lines start "[RP2-STALL]"; addresses are
+// module+offset, named offline with the unstripped build.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::atomic<int64_t> g_last_present_ms{0};
+
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+struct StallSample {
+  int64_t ms;
+  std::vector<uintptr_t> stack;
+};
+
+struct StallTarget {
+  unsigned tid = 0;
+  std::string name;
+  std::vector<StallSample> ring;  // oldest first, last ~2 s
+};
+
+bool WantThread(unsigned tid, unsigned pid, const std::string& comm) {
+  return tid == pid || comm.rfind("Main XThread", 0) == 0 || comm.rfind("GPU Commands", 0) == 0 ||
+         comm.rfind("AK::", 0) == 0 || comm.rfind("Audio Worker", 0) == 0 ||
+         comm.rfind("XThread", 0) == 0;
+}
+
+void ReportStall(std::vector<StallTarget>& targets, int64_t from, int64_t to) {
+  std::printf("[RP2-STALL] %lld ms without a frame\n", static_cast<long long>(to - from));
+  for (auto& t : targets) {
+    std::map<std::vector<uintptr_t>, unsigned> counts;
+    unsigned n = 0;
+    for (const auto& smp : t.ring) {
+      if (smp.ms <= from || smp.ms > to) continue;
+      ++counts[smp.stack];
+      ++n;
+    }
+    if (!n) continue;
+    std::vector<std::pair<unsigned, const std::vector<uintptr_t>*>> order;
+    for (auto& kv : counts) order.push_back({kv.second, &kv.first});
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::printf("[RP2-STALL]  thread %u \"%s\": %u samples, %zu distinct stacks\n", t.tid,
+                t.name.c_str(), n, counts.size());
+    for (size_t k = 0; k < order.size() && k < 2; ++k) {
+      std::printf("[RP2-STALL]   -- %u of %u\n", order[k].first, n);
+      void* frames[kMaxFrames];
+      const auto& st = *order[k].second;
+      const int depth = static_cast<int>(std::min<size_t>(st.size(), 28));
+      for (int i = 0; i < depth; ++i) frames[i] = reinterpret_cast<void*>(st[size_t(i)]);
+      WriteFrames(stdout, frames, depth, 0);
+    }
+  }
+  WriteIoTraceWindow(stdout, from - 50, to);
+  std::printf("[RP2-STALL] end of report\n");
+  std::fflush(stdout);
+}
+
+void RunStallWatcher(int threshold_ms) {
+  const unsigned self = CurrentKernelTid();
+  const unsigned pid = static_cast<unsigned>(getpid());
+  std::vector<StallTarget> targets;
+  int64_t next_scan = 0;
+  int64_t stall_from = 0;  // last present before the current gap (0: none)
+  int reports = 0;
+  void* pcs[kMaxFrames];
+  auto next = std::chrono::steady_clock::now();
+  for (;;) {
+    const int64_t now = SteadyMs();
+    if (now >= next_scan) {  // threads come and go: look again every 2 s
+      next_scan = now + 2000;
+      for (unsigned tid : ListThreads()) {
+        if (tid == self) continue;
+        bool known = false;
+        for (auto& t : targets) known = known || t.tid == tid;
+        if (known) continue;
+        const std::string comm =
+            ReadSmallFile("/proc/self/task/" + std::to_string(tid) + "/comm");
+        if (!WantThread(tid, pid, comm)) continue;
+        StallTarget t;
+        t.tid = tid;
+        t.name = comm;
+        targets.push_back(std::move(t));
+      }
+    }
+    for (auto& t : targets) {
+      int n;
+      {
+        std::lock_guard<std::mutex> lock(g_dump_mutex);
+        n = CaptureThread(t.tid, pcs);
+      }
+      if (n < 0) continue;
+      StallSample smp;
+      smp.ms = SteadyMs();
+      for (int i = 2; i < n; ++i) smp.stack.push_back(reinterpret_cast<uintptr_t>(pcs[i]));
+      t.ring.push_back(std::move(smp));
+      size_t drop = 0;
+      while (drop < t.ring.size() && t.ring[drop].ms < now - 2000) ++drop;
+      if (drop) t.ring.erase(t.ring.begin(), t.ring.begin() + static_cast<long>(drop));
+    }
+    const int64_t last = g_last_present_ms.load(std::memory_order_relaxed);
+    if (last) {
+      if (!stall_from && now - last > threshold_ms) {
+        stall_from = last;
+      } else if (stall_from && last > stall_from) {
+        if (reports < 200) {
+          ++reports;
+          ReportStall(targets, stall_from, last);
+        }
+        stall_from = 0;
+      }
+    }
+    next += std::chrono::milliseconds(10);
+    const auto wake = std::chrono::steady_clock::now();
+    if (next < wake) next = wake;  // sampling fell behind: don't burst
+    std::this_thread::sleep_until(next);
+  }
+}
+
+}  // namespace
+
+void NotePresent() { g_last_present_ms.store(SteadyMs(), std::memory_order_relaxed); }
+
+void StartStallWatcherFromEnv() {
+  const char* v = std::getenv("REPIGGLE2_STALL_MS");
+  const int ms = v ? std::atoi(v) : 0;
+  if (ms <= 0) return;
+  InstallThreadDumpHandler();
+  std::printf("[RP2-STALL] reporting gaps of more than %d ms between frames\n", ms);
+  std::fflush(stdout);
+  std::thread(RunStallWatcher, ms).detach();
+}
+
 void StartProfilerFromEnv(const char* out_dir) {
   const char* v = std::getenv("REPIGGLE2_PROFILE");
   if (!v || !*v) return;
@@ -334,6 +477,8 @@ void InstallThreadDumpHandler() {}
 void WriteAllThreadStacks(FILE*, unsigned) {}
 unsigned CurrentKernelTid() { return 0; }
 void StartProfilerFromEnv(const char*) {}
+void NotePresent() {}
+void StartStallWatcherFromEnv() {}
 }  // namespace repiggle2
 
 #endif

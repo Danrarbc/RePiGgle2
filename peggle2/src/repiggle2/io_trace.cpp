@@ -28,6 +28,7 @@ constexpr size_t kEntries = 96;
 
 struct Entry {
   int64_t ms;
+  int64_t start_ms;  // when the call began
   const char* op;
   uint32_t lr;
   uint32_t a[6];
@@ -64,10 +65,11 @@ void ReadAnsiName(uint8_t* base, uint32_t object_attributes, char* out, size_t o
 }
 
 void Record(const char* op, const PPCContext& before, uint32_t result, uint32_t extra,
-            uint64_t offset, const char* name) {
+            uint64_t offset, const char* name, int64_t start_ms = -1) {
   std::lock_guard<std::mutex> lock(g_mutex);
   Entry& e = g_ring[g_count % kEntries];
   e.ms = NowMs();
+  e.start_ms = start_ms < 0 ? e.ms : start_ms;
   e.op = op;
   e.lr = static_cast<uint32_t>(before.lr);
   e.a[0] = before.r3.u32;
@@ -134,9 +136,33 @@ void WriteIoTrace(FILE* f) {
   std::fflush(f);
 }
 
+void WriteIoTraceWindow(FILE* f, int64_t from_ms, int64_t to_ms) {
+  if (!f) return;
+  Entry copy[kEntries];
+  uint64_t count;
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::memcpy(copy, g_ring, sizeof(copy));
+    count = g_count;
+  }
+  const uint64_t first = count > kEntries ? count - kEntries : 0;
+  int shown = 0;
+  for (uint64_t i = first; i < count; ++i) {
+    const Entry& e = copy[i % kEntries];
+    if (e.ms < from_ms || e.start_ms > to_ms) continue;
+    std::fprintf(f, "[RP2-STALL]  io +%lld ms, %lld ms long: %s lr=%08X -> %08X extra=%08X off=%llX %s\n",
+                 static_cast<long long>(e.start_ms - from_ms),
+                 static_cast<long long>(e.ms - e.start_ms), e.op, e.lr, e.result, e.extra,
+                 static_cast<unsigned long long>(e.offset), e.name);
+    ++shown;
+  }
+  if (!shown) std::fprintf(f, "[RP2-STALL]  no file system calls\n");
+}
+
 }  // namespace repiggle2
 
 using repiggle2::Next;
+using repiggle2::NowMs;
 using repiggle2::Record;
 using repiggle2::ReadAnsiName;
 using repiggle2::MaybeDelayRead;
@@ -148,9 +174,10 @@ extern "C" void __imp__NtCreateFile(PPCContext& __restrict ctx, uint8_t* base) {
   const PPCContext before = ctx;
   char name[72];
   ReadAnsiName(base, before.r5.u32, name, sizeof(name));
+  const int64_t t0 = NowMs();
   original(ctx, base);
   const uint32_t handle = before.r3.u32 ? REX_LOAD_U32(before.r3.u32) : 0;
-  Record("NtCreateFile", before, ctx.r3.u32, handle, 0, name);
+  Record("NtCreateFile", before, ctx.r3.u32, handle, 0, name, t0);
 }
 
 // NtOpenFile(handle_out, access, object_attributes, iosb, share, options)
@@ -159,9 +186,10 @@ extern "C" void __imp__NtOpenFile(PPCContext& __restrict ctx, uint8_t* base) {
   const PPCContext before = ctx;
   char name[72];
   ReadAnsiName(base, before.r5.u32, name, sizeof(name));
+  const int64_t t0 = NowMs();
   original(ctx, base);
   const uint32_t handle = before.r3.u32 ? REX_LOAD_U32(before.r3.u32) : 0;
-  Record("NtOpenFile", before, ctx.r3.u32, handle, 0, name);
+  Record("NtOpenFile", before, ctx.r3.u32, handle, 0, name, t0);
 }
 
 // NtReadFile(handle, event, apc, apc_ctx, iosb, buffer, length, offset_ptr)
@@ -169,24 +197,26 @@ extern "C" void __imp__NtReadFile(PPCContext& __restrict ctx, uint8_t* base) {
   static const auto original = Next("__imp__NtReadFile");
   const PPCContext before = ctx;
   const uint64_t offset = before.r10.u32 ? REX_LOAD_U64(before.r10.u32) : ~0ull;
+  const int64_t t0 = NowMs();
   MaybeDelayRead();
   original(ctx, base);
   const uint32_t bytes = before.r7.u32 ? REX_LOAD_U32(before.r7.u32 + 4) : 0;
   char len[24];
   std::snprintf(len, sizeof(len), "len=%X", before.r9.u32);
-  Record("NtReadFile", before, ctx.r3.u32, bytes, offset, len);
+  Record("NtReadFile", before, ctx.r3.u32, bytes, offset, len, t0);
 }
 
 extern "C" void __imp__NtReadFileScatter(PPCContext& __restrict ctx, uint8_t* base) {
   static const auto original = Next("__imp__NtReadFileScatter");
   const PPCContext before = ctx;
   const uint64_t offset = before.r10.u32 ? REX_LOAD_U64(before.r10.u32) : ~0ull;
+  const int64_t t0 = NowMs();
   MaybeDelayRead();
   original(ctx, base);
   const uint32_t bytes = before.r7.u32 ? REX_LOAD_U32(before.r7.u32 + 4) : 0;
   char len[24];
   std::snprintf(len, sizeof(len), "len=%X", before.r9.u32);
-  Record("NtReadFileScatter", before, ctx.r3.u32, bytes, offset, len);
+  Record("NtReadFileScatter", before, ctx.r3.u32, bytes, offset, len, t0);
 }
 
 #define RP2_TRACE_SIMPLE(import, label)                                    \

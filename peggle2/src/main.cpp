@@ -5703,6 +5703,7 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   repiggle2::InstallThreadDumpHandler();
   repiggle2::StartProfilerFromEnv(GetWritableAppDirectory().string().c_str());
+  repiggle2::StartStallWatcherFromEnv();
   rex::ui::Presenter::SetExternalGuestPacerActive(true);
   if (auto drag_arg = GetArgument("game"); drag_arg && !drag_arg->empty()) {
     g_cli_positional_game = *drag_arg;

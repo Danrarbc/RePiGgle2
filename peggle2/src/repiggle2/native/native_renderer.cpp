@@ -46,6 +46,7 @@
 //                                while over 3/4 of it
 
 #include "native_renderer.h"
+#include "../thread_dump.h"
 #include "texture_transcode.h"
 
 #include <chrono>
@@ -2313,6 +2314,7 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
 }
 
 void VulkanRenderer::EndFrame(const PresentTarget* target) {
+  repiggle2::NotePresent();  // for the stall watcher (REPIGGLE2_STALL_MS)
   FlushCapture();
   ++frame_;
   if (frame_ % 120 == 0) {
