@@ -33,6 +33,7 @@
 //   REPIGGLE2_NATIVE_DIRECT_PRESENT  1 (default): when the game never samples
 //                                the frame's resolve address, present straight
 //                                from the render target and skip the copy
+//   REPIGGLE2_NATIVE_DRAWLIST_FRAME  log every draw of this frame (default 0 = off)
 //   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
 //                                N frames (default 300; 0 = off)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
@@ -43,6 +44,7 @@
 #include "texture_transcode.h"
 
 #include <chrono>
+#include <cmath>
 
 #include <vulkan/vulkan.h>
 
@@ -259,6 +261,7 @@ class VulkanRenderer final : public Renderer {
     bool pending = false;          // submitted, fence not yet waited on
     VkQueryPool timestamps = VK_NULL_HANDLE;  // [0] start, then one per Mark()
     std::vector<uint8_t> marks;                // category of each interval
+    std::vector<int16_t> mark_targets;         // render target id of a pass interval, else -1
     std::vector<Range> staging;    // ring memory its commands read
     std::vector<Range> vertices;
   };
@@ -319,6 +322,19 @@ class VulkanRenderer final : public Renderer {
   uint32_t front_w_ = 0, front_h_ = 0;
   std::unordered_set<uint32_t> sampled_resolves_;  // resolve addresses the game samples
   uint64_t stat_clear_passes_ = 0, stat_copies_ = 0, stat_direct_ = 0;
+  // Per render target statistics (index from TargetId).
+  struct TargetStats {
+    uint64_t passes = 0, draws = 0, blended = 0, verts = 0;
+    uint64_t tex_dxt = 0, tex_resolved = 0, tex_r8 = 0, untextured = 0, video = 0;
+    double pixels = 0.0;  // estimated pixels drawn (triangle areas)
+    double gpu_ms = 0.0;
+  };
+  std::unordered_map<const Image*, int> target_ids_;
+  std::vector<TargetStats> target_stats_;
+  std::vector<std::string> target_names_;
+  int TargetId(const Image* im);
+  double EstimatePixels(const DrawDesc& d) const;
+  uint64_t drawlist_frame_ = 0;
   uint32_t vp_x_ = 0, vp_y_ = 0, vp_w_ = 1280, vp_h_ = 720;
   uint32_t front_address_ = 0;
   uint64_t frame_ = 0;
@@ -377,6 +393,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
   stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 300);
+  drawlist_frame_ = uint64_t(std::max(0, EnvInt("REPIGGLE2_NATIVE_DRAWLIST_FRAME", 0)));
   clear_load_ = EnvInt("REPIGGLE2_NATIVE_CLEAR_LOAD", 1) != 0;
   direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
   {
@@ -858,6 +875,7 @@ void VulkanRenderer::BeginCmd() {
     vkCmdResetQueryPool(cmd_, q, 0, kMaxMarks + 1);
     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
     slots_[cur_].marks.clear();
+    slots_[cur_].mark_targets.clear();
   }
   cmd_open_ = true;
 }
@@ -925,6 +943,58 @@ void VulkanRenderer::UseSlot(int i) {
   decode_pool_ = slots_[i].decode_pool;
 }
 
+int VulkanRenderer::TargetId(const Image* im) {
+  auto it = target_ids_.find(im);
+  if (it != target_ids_.end()) return it->second;
+  const int id = int(target_stats_.size());
+  target_ids_[im] = id;
+  target_stats_.emplace_back();
+  uint32_t surface = 0;
+  for (const auto& kv : targets_) {
+    if (&kv.second == im) surface = kv.first;
+  }
+  char name[48];
+  std::snprintf(name, sizeof(name), "%ux%u@%08X", im->width, im->height, surface);
+  target_names_.emplace_back(name);
+  return id;
+}
+
+// Pixels the draw covers, summed over its triangles (overlaps count twice):
+// positions through c0..c3 as the vertex shader does, clamped to the viewport.
+double VulkanRenderer::EstimatePixels(const DrawDesc& d) const {
+  if (d.ps == PixelShader::kVideo) return double(vp_w_) * vp_h_;
+  auto pos = [&](uint32_t i, float* xy) {
+    float v[4];
+    std::memcpy(v, d.vertices + size_t(i) * (d.stride / 4), sizeof(v));
+    float p[4];
+    for (int k = 0; k < 4; ++k) {
+      p[k] = v[0] * d.vs_c[k] + v[1] * d.vs_c[4 + k] + v[2] * d.vs_c[8 + k] + v[3] * d.vs_c[12 + k];
+    }
+    const float w = std::fabs(p[3]) > 1e-6f ? p[3] : 1.0f;
+    const float nx = std::clamp(p[0] / w, -1.0f, 1.0f), ny = std::clamp(p[1] / w, -1.0f, 1.0f);
+    xy[0] = (nx + 1.0f) * 0.5f * float(vp_w_);
+    xy[1] = (ny + 1.0f) * 0.5f * float(vp_h_);
+  };
+  auto tri = [&](uint32_t a, uint32_t b, uint32_t c) {
+    float pa[2], pb[2], pc[2];
+    pos(a, pa);
+    pos(b, pb);
+    pos(c, pc);
+    return 0.5 * std::fabs(double(pb[0] - pa[0]) * (pc[1] - pa[1]) -
+                           double(pc[0] - pa[0]) * (pb[1] - pa[1]));
+  };
+  double sum = 0.0;
+  const uint32_t n = d.vertex_count;
+  if (d.topology == 4) {
+    for (uint32_t i = 0; i + 2 < n; i += 3) sum += tri(i, i + 1, i + 2);
+  } else if (d.topology == 5) {
+    for (uint32_t i = 1; i + 1 < n; ++i) sum += tri(0, i, i + 1);
+  } else {
+    for (uint32_t i = 0; i + 2 < n; ++i) sum += tri(i, i + 1, i + 2);
+  }
+  return sum;
+}
+
 // Ends a timed interval: the GPU time since the previous mark is counted
 // under cat. Only outside rendering passes.
 void VulkanRenderer::Mark(MarkCat cat) {
@@ -933,6 +1003,8 @@ void VulkanRenderer::Mark(MarkCat cat) {
   if (!sl.timestamps || !cmd_open_) return;
   if (sl.marks.size() >= (cat == kMarkTail ? kMaxMarks : kMaxMarks - 1)) return;
   sl.marks.push_back(cat);
+  sl.mark_targets.push_back(
+      int16_t((cat == kMarkMainPass || cat == kMarkOtherPass) && rt_ ? TargetId(rt_) : -1));
   vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.timestamps,
                       uint32_t(sl.marks.size()));
 }
@@ -953,7 +1025,10 @@ void VulkanRenderer::WaitSlot(int i) {
       const double to_ms = timestamp_period_ns_ * 1e-6;
       stat_gpu_ms_ += double((ts[n - 1] - ts[0]) & timestamp_mask_) * to_ms;
       for (uint32_t i = 1; i < n; ++i) {
-        stat_cat_ms_[sl.marks[i - 1]] += double((ts[i] - ts[i - 1]) & timestamp_mask_) * to_ms;
+        const double ms = double((ts[i] - ts[i - 1]) & timestamp_mask_) * to_ms;
+        stat_cat_ms_[sl.marks[i - 1]] += ms;
+        const int tid = sl.mark_targets[i - 1];
+        if (tid >= 0 && size_t(tid) < target_stats_.size()) target_stats_[tid].gpu_ms += ms;
       }
       ++stat_gpu_samples_;
     }
@@ -1067,6 +1142,7 @@ void VulkanRenderer::BeginRendering(const VkRect2D* area, const VkClearColorValu
   cmd_begin_rendering_(cmd_, &ri);
   rendering_ = true;
   ++stat_passes_;
+  if (stats_frames_ > 0) ++target_stats_[TargetId(rt_)].passes;
 }
 
 void VulkanRenderer::EndRendering() {
@@ -1556,6 +1632,29 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
     if (!RingAlloc(vertices_, &vertex_head_, true, vbytes, 16, &vertex_offset)) return;
   }
   ++stat_draws_;
+  if (stats_frames_ > 0 || drawlist_frame_) {
+    TargetStats& ts = target_stats_[TargetId(rt_)];
+    const double px = EstimatePixels(d);
+    ++ts.draws;
+    ts.verts += d.vertex_count;
+    ts.pixels += px;
+    const bool opaque = (d.blend & 0x1FFF1FFFu) == 0x00010001u;
+    if (!opaque) ++ts.blended;
+    if (d.ps == PixelShader::kVideo) ++ts.video;
+    else if (d.ps == PixelShader::kColor || d.tex_count == 0) ++ts.untextured;
+    else if (d.tex[0].format == kFmt8888) ++ts.tex_resolved;
+    else if (d.tex[0].format == kFmt8) ++ts.tex_r8;
+    else ++ts.tex_dxt;
+    if (drawlist_frame_ && frame_ == drawlist_frame_) {
+      const TextureDesc& t0 = d.tex[0];
+      Log("draw frame %llu target %s vp %u,%u %ux%u ps=%d topo=%u verts=%u blend=%08X "
+          "~%.0f px; tex fmt=%u %ux%u @%08X",
+          static_cast<unsigned long long>(frame_), target_names_[TargetId(rt_)].c_str(), vp_x_,
+          vp_y_, vp_w_, vp_h_, int(d.ps), d.topology, d.vertex_count, d.blend, px,
+          d.tex_count ? t0.format : 0, d.tex_count ? t0.width : 0, d.tex_count ? t0.height : 0,
+          d.tex_count ? t0.address : 0);
+    }
+  }
 
   std::memcpy(vertices_.map + vertex_offset, d.vertices, vbytes);
   VkDescriptorImageInfo ii[3];
@@ -1804,6 +1903,22 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
           stat_cat_ms_[kMarkMainPass] / n, stat_cat_ms_[kMarkOtherPass] / n,
           stat_cat_ms_[kMarkResolve] / n, stat_cat_ms_[kMarkUpload] / n,
           stat_cat_ms_[kMarkPresent] / n, stat_cat_ms_[kMarkTail] / n);
+    }
+    for (size_t i = 0; i < target_stats_.size(); ++i) {
+      TargetStats& t = target_stats_[i];
+      if (!t.passes && !t.draws) continue;
+      const Image* im = nullptr;
+      for (const auto& kv : target_ids_) {
+        if (kv.second == int(i)) im = kv.first;
+      }
+      const double area = im && im->width ? double(im->width) * im->height : 1.0;
+      Log("  target %s: %.1f passes, %.1f draws (%.1f blended), %.0f verts, ~%.2f Mpix "
+          "(%.1fx its area), GPU %.2f ms; textures: DXT %.1f, resolved %.1f, R8 %.1f, "
+          "none %.1f, video %.1f",
+          target_names_[i].c_str(), t.passes / n, t.draws / n, t.blended / n, t.verts / n,
+          t.pixels / n / 1e6, t.pixels / n / area, t.gpu_ms / n, t.tex_dxt / n,
+          t.tex_resolved / n, t.tex_r8 / n, t.untextured / n, t.video / n);
+      t = TargetStats{};
     }
     for (double& v : stat_cat_ms_) v = 0.0;
     stat_draws_ = stat_passes_ = stat_submits_ = stat_waits_ = 0;
