@@ -44,6 +44,7 @@ constexpr uint32_t kFlagRestart = 17;    // request flags object: restart (16 is
 enum class Stage {
   kWaitFirstLoad,  // the replay is still driving
   kSettle,         // a level is loading: wait for aiming
+  kShot,           // ready: screenshot taken, wait a second before measuring
   kMeasure,        // play for the measured window
   kRequest,        // waiting for the gameplay screen's update to take the restart
   kAwaitReload,    // restart requested: wait for the loader
@@ -91,7 +92,7 @@ size_t g_end = 0;  // one past the last level index to run
 std::string g_filter;
 std::vector<std::string> g_summary;
 std::string g_shot_dir = "bench-shots";
-bool g_shot_taken = false;
+uint64_t g_ready_ms = 0;  // switch to ready to aim, for the level being measured
 
 uint64_t NowMs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -402,24 +403,15 @@ void Tick(uint64_t now) {
 
     case Stage::kSettle:
       if (aiming && in_stage > 1000) {
-        const uint64_t ready_ms = g_restart_ms ? now - g_restart_ms : 0;
         if (g_current >= 0) {
-          std::fprintf(stderr,
-                       "[RP2-BENCH] level %d %s: ready to aim %llu ms after the switch (background "
-                       "%.0f ms, file load %.0f ms); measuring %d s\n",
-                       g_current, g_levels[g_current].file.c_str(),
-                       static_cast<unsigned long long>(ready_ms), g_bg_ms, g_load_ms, g_seconds);
-          char line[200];
-          std::snprintf(line, sizeof line, "%d %s ready %llu ms, background %.0f ms, file %.0f ms",
-                        g_current, g_levels[g_current].file.c_str(),
-                        static_cast<unsigned long long>(ready_ms), g_bg_ms, g_load_ms);
-          g_summary.push_back(line);
-          Enter(Stage::kMeasure, now);
-          g_last_fire_ms = now;
-          g_shot_taken = false;
-          g_shot = 0;
-          g_fire_pending = false;
-          g_pegs_start = snap.valid ? snap.unhit_pegs : -1;
+          // The screenshot (a readback and a file write on the game's thread,
+          // ~140 ms on the Pi) is taken now, and measuring starts a second
+          // later, so it isn't counted as a hitch.
+          g_ready_ms = g_restart_ms ? now - g_restart_ms : 0;
+          char num[16];
+          std::snprintf(num, sizeof num, "%03d-", g_current);
+          Shot(num + g_levels[g_current].file);
+          Enter(Stage::kShot, now);
         } else {
           std::fprintf(stderr, "[RP2-BENCH] the replay's level is ready: starting the run\n");
           Enter(Stage::kRequest, now);
@@ -429,15 +421,27 @@ void Tick(uint64_t now) {
       }
       break;
 
-    case Stage::kMeasure:
-      // One screenshot per level, to check the level shown is the one asked
-      // for (REPIGGLE2_BENCH_SHOTS: folder, default bench-shots; empty: none).
-      if (!g_shot_taken && in_stage >= 5000) {
-        g_shot_taken = true;
-        char num[16];
-        std::snprintf(num, sizeof num, "%03d-", g_current);
-        Shot(num + g_levels[g_current].file);
+    case Stage::kShot:
+      if (in_stage >= 1000) {
+        std::fprintf(stderr,
+                     "[RP2-BENCH] level %d %s: ready to aim %llu ms after the switch (background "
+                     "%.0f ms, file load %.0f ms); measuring %d s\n",
+                     g_current, g_levels[g_current].file.c_str(),
+                     static_cast<unsigned long long>(g_ready_ms), g_bg_ms, g_load_ms, g_seconds);
+        char line[200];
+        std::snprintf(line, sizeof line, "%d %s ready %llu ms, background %.0f ms, file %.0f ms",
+                      g_current, g_levels[g_current].file.c_str(),
+                      static_cast<unsigned long long>(g_ready_ms), g_bg_ms, g_load_ms);
+        g_summary.push_back(line);
+        Enter(Stage::kMeasure, now);
+        g_last_fire_ms = now;
+        g_shot = 0;
+        g_fire_pending = false;
+        g_pegs_start = snap.valid ? snap.unhit_pegs : -1;
       }
+      break;
+
+    case Stage::kMeasure:
       if (in_stage >= uint64_t(g_seconds) * 1000) {
         g_aim_on.store(false);
         const int hit = (g_pegs_start >= 0 && snap.valid) ? g_pegs_start - snap.unhit_pegs : -1;

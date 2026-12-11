@@ -39,7 +39,7 @@
 //                                skipped (with the resolve) when everything it
 //                                uses is the same as last time; 0 turns it off
 //   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
-//                                N frames (default 300; 0 = off)
+//                                N frames (default 0 = off)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/8 of
 //                                RAM); textures not drawn recently are freed
 //                                past it, and ones unused for 1800 frames
@@ -62,6 +62,7 @@
 #include <memory>
 
 #include <unistd.h>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -82,14 +83,72 @@ namespace {
 #include "present_frag.h"
 #include "dxt5_decode_comp.h"
 
+// Log lines are written by a thread of their own: the renderer runs on the
+// game's main thread, and a write to the log (on the Pi, an SD card) can
+// block for a long time; a 700 KB screenshot write held a frame back for
+// ~140 ms. Lines still queued at exit are written then.
+class LogWriter {
+ public:
+  static LogWriter& Get() {
+    static LogWriter* w = new LogWriter();  // never destroyed: logging may run during exit
+    return *w;
+  }
+  void Push(std::string line) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (queue_.size() >= 4096) {
+        ++dropped_;
+        return;
+      }
+      queue_.push_back(std::move(line));
+    }
+    cv_.notify_one();
+  }
+  void Drain() {
+    std::vector<std::string> lines;
+    size_t dropped;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      lines.swap(queue_);
+      dropped = dropped_;
+      dropped_ = 0;
+    }
+    if (lines.empty() && !dropped) return;
+    std::lock_guard<std::mutex> write_lock(write_mutex_);  // keep lines in order
+    for (const std::string& l : lines) std::fputs(l.c_str(), stdout);
+    if (dropped) std::printf("[RP2-NATIVE] (%zu log lines dropped: the log fell behind)\n", dropped);
+    std::fflush(stdout);
+  }
+
+ private:
+  LogWriter() {
+    std::thread([this] {
+      for (;;) {
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          cv_.wait(lock, [this] { return !queue_.empty() || dropped_; });
+        }
+        Drain();
+      }
+    }).detach();
+    std::atexit([] { LogWriter::Get().Drain(); });
+  }
+  std::mutex mutex_, write_mutex_;
+  std::condition_variable cv_;
+  std::vector<std::string> queue_;
+  size_t dropped_ = 0;
+};
+
 void Log(const char* fmt, ...) {
-  std::printf("[RP2-NATIVE] ");
+  char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  std::vprintf(fmt, ap);
+  std::vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  std::printf("\n");
-  std::fflush(stdout);
+  std::string line = "[RP2-NATIVE] ";
+  line += buf;
+  line += '\n';
+  LogWriter::Get().Push(std::move(line));
 }
 
 // Logs a message once per distinct key.
@@ -321,7 +380,7 @@ class VulkanRenderer final : public Renderer {
   uint64_t stat_gpu_samples_ = 0;
   double stat_upload_ms_ = 0.0;   // CPU time in texture uploads
   uint64_t stat_uploads_ = 0, stat_upload_bytes_ = 0;
-  int stats_frames_ = 300;
+  int stats_frames_ = 0;
   float timestamp_period_ns_ = 0.0f;  // 0: no timestamps
   uint64_t timestamp_mask_ = ~0ull;
   std::chrono::steady_clock::time_point stat_t0_ = std::chrono::steady_clock::now();
@@ -484,7 +543,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
     return false;
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
-  stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 300);
+  stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 0);
   drawlist_frame_ = uint64_t(std::max(0, EnvInt("REPIGGLE2_NATIVE_DRAWLIST_FRAME", 0)));
   skip_unchanged_ = EnvInt("REPIGGLE2_NATIVE_SKIP_UNCHANGED", 1) != 0;
   clear_load_ = EnvInt("REPIGGLE2_NATIVE_CLEAR_LOAD", 1) != 0;
