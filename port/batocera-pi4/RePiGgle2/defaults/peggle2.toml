@@ -1,0 +1,14 @@
+# Peggle 2 - Raspberry Pi 4 (2 GB) defaults for Batocera
+gpu_backend = "vulkan"
+license_mask = 1
+vsync = false
+occlusion_query_enable = false
+async_shader_compilation = true
+readback_memexport = false
+direct_host_resolve = false
+render_target_path_vulkan = ""
+present_effect = "bilinear"
+# Keep GPU texture cache small: the Pi's GPU shares 1.8 GB with everything else.
+texture_cache_memory_limit_soft = 96
+texture_cache_memory_limit_hard = 192
+texture_cache_memory_limit_soft_lifetime = 10
