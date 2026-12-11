@@ -6713,6 +6713,27 @@ extern "C" REX_FUNC(sub_8260D410) {
                          uint32_t(ctx.lr));
         InputTraceChange("host focus", 0, is_game_active ? 1 : 0, uint32_t(ctx.lr));
       }
+      // Back/Select opens and closes the F1 menu. It toggles on release, and
+      // only if no other button was pressed while it was held, so Select-based
+      // hotkey chords (Batocera uses Select as its hotkey) never open the menu.
+      // The game never sees Back.
+      if (ctx.r3.u32 == 0) {
+        static bool s_back_held = false;
+        static bool s_back_chorded = false;
+        const bool back_down = (existing_buttons & 0x0020) != 0;
+        const bool others = (existing_buttons & static_cast<uint16_t>(~0x0020)) != 0 ||
+                            existing_lt > 64 || existing_rt > 64;
+        if (back_down) {
+          if (!s_back_held) s_back_chorded = others;
+          else if (others) s_back_chorded = true;
+        } else if (s_back_held && !s_back_chorded) {
+          const bool next = !g_menu_open.load(std::memory_order_relaxed);
+          g_menu_open.store(next, std::memory_order_relaxed);
+          if (!next) g_cheats_submenu_open.store(false, std::memory_order_relaxed);
+        }
+        s_back_held = back_down;
+        existing_buttons &= static_cast<uint16_t>(~0x0020);
+      }
 
       static bool s_controller_active = false;
       static bool s_manual_aim_override = false;
