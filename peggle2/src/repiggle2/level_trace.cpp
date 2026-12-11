@@ -25,6 +25,8 @@ DECLARE_REX_FUNC(sub_821AC918);  // LevelMgr::Load (level list JSON)
 DECLARE_REX_FUNC(sub_821C61F8);  // "Beat level %d": next-level search
 DECLARE_REX_FUNC(sub_822996E0);  // gameplay screen update (handles restart/quit requests)
 DECLARE_REX_FUNC(sub_8228F120);  // the other gameplay screen class's update
+DECLARE_REX_FUNC(sub_821CA730);  // GameRules: stop the level (clears +981)
+DECLARE_REX_FUNC(sub_821CA238);  // GameRules: unload the level (if stopped; clears +980)
 
 namespace {
 
@@ -139,7 +141,19 @@ extern "C" REX_FUNC(sub_8228F120) {
 extern "C" REX_FUNC(sub_821CA298) {
   REX_FUNC_PROLOGUE();
   const uint32_t game_rules = ctx.r3.u32;
-  repiggle2::bench::OnLevelLoadBegin(game_rules, base);
+  if (repiggle2::bench::OnLevelLoadBegin(game_rules, base)) {
+    // A swapped-in level: LoadLevel does nothing while a level is loaded
+    // (+980) or running (+981), so stop and unload the current one first,
+    // as the game does, keeping this call's arguments.
+    const PPCContext saved = ctx;
+    ctx.r3.u32 = game_rules;
+    sub_821CA730(ctx, base);
+    ctx.r3.u32 = game_rules;
+    sub_821CA238(ctx, base);
+    std::fprintf(stderr, "[RP2-BENCH] stopped and unloaded the current level (+980 %u, +981 %u)\n",
+                 base[game_rules + 980], base[game_rules + 981]);
+    ctx = saved;
+  }
   if (Enabled()) LogCall("GameRules::LoadLevel(sub_821CA298)", ctx, base);
   g_depth.fetch_add(1);
   __imp__sub_821CA298(ctx, base);

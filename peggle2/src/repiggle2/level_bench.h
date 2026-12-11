@@ -30,8 +30,9 @@ bool WantsReplayStopped();
 bool Finished(int* exit_code);
 
 // From the hook on the game's level loader (sub_821CA298, this = GameRules):
-// may swap the level entry at this+988 before the load.
-void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
+// may swap the level entry at this+988 before the load. True when it did:
+// the hook then stops and unloads the current level first.
+bool OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
 void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result);
 // How to make a gameplay screen class load another level. Either a restart
 // request (pending byte, request flags object with byte +17: restart, and

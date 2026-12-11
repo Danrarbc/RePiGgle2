@@ -36,7 +36,7 @@ namespace {
 
 constexpr uint16_t kBtnA = 0x1000;
 constexpr uint32_t kLevelOffset = 988;  // GameRules: level entry
-constexpr uint32_t kLoadedFlag = 980;   // GameRules: a level is loaded (byte)
+constexpr uint32_t kLoadedFlag = 980;   // GameRules: a level is loaded (byte; +981: running)
 constexpr uint32_t kNameOffset = 40;    // level entry: file name (std::string)
 constexpr uint32_t kFlagRestart = 17;    // request flags object: restart (16 is quit)
 
@@ -223,8 +223,9 @@ bool Finished(int* exit_code) {
   return true;
 }
 
-void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base) {
-  if (!Enabled()) return;
+bool OnLevelLoadBegin(uint32_t game_rules, uint8_t* base) {
+  if (!Enabled()) return false;
+  bool swapped = false;
   std::lock_guard<std::mutex> lock(g_mutex);
   g_base = base;
   const uint32_t entry = Load32(base, game_rules + kLevelOffset);
@@ -239,19 +240,17 @@ void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base) {
                    l.entry);
       Store32(base, game_rules + kLevelOffset, l.entry);
     }
-    // LoadLevel does nothing while +980 ("a level is loaded") or +981 is
-    // set; with them clear it clears the board itself (its method 84 and the
-    // board object at +984) before loading the file.
-    const uint8_t loaded = base[game_rules + kLoadedFlag], other = base[game_rules + kLoadedFlag + 1];
-    base[game_rules + kLoadedFlag] = 0;
-    std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: loading (+980 was %u, +981 %u)\n", g_current,
-                 g_levels.size(), l.file.c_str(), loaded, other);
+    std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: loading (+980 %u, +981 %u)\n", g_current,
+                 g_levels.size(), l.file.c_str(), base[game_rules + kLoadedFlag],
+                 base[game_rules + kLoadedFlag + 1]);
+    swapped = true;
   } else {
     std::fprintf(stderr, "[RP2-BENCH] level load at stage %d, entry %08X (not swapped)\n",
                  int(g_stage), entry);
   }
   g_load_begin_ms = NowMs();
   std::fflush(stderr);
+  return swapped;
 }
 
 void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result) {
