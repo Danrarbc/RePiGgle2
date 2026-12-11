@@ -106,8 +106,12 @@ int EnvInt(const char* name, int fallback) {
   return (e && *e) ? std::atoi(e) : fallback;
 }
 
-constexpr VkDeviceSize kStagingSize = 80ull << 20;  // a 4096x4096 RGBA8 atlas fits
-constexpr VkDeviceSize kVertexSize = 32ull << 20;
+// Staging: a 4096x4096 atlas has to fit. As RGBA8 (CPU decode) that's 64 MB;
+// as ETC2 or BC3 blocks 16 MB, so the ring can be much smaller.
+constexpr VkDeviceSize kStagingSizeRgba = 80ull << 20;
+constexpr VkDeviceSize kStagingSizeBlocks = 24ull << 20;
+// A frame's vertices are a few hundred KB.
+constexpr VkDeviceSize kVertexSize = 8ull << 20;
 constexpr uint32_t kMaxSetsPerFrame = 8192;
 constexpr uint32_t kMaxDecodesPerFrame = 256;  // GPU DXT5 decodes between submits
 constexpr uint32_t kPushSize = 160;
@@ -210,6 +214,9 @@ class VulkanRenderer final : public Renderer {
   void Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h, bool is_frame) override;
   void EndFrame(const PresentTarget* target) override;
   bool HasFrame() const override { return front_address_ != 0; }
+  void FrameSize(uint32_t* width, uint32_t* height) const override {
+    NativeFrameSize(width, height);
+  }
 
  private:
   // Setup helpers.
@@ -470,10 +477,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   if (EnvInt("REPIGGLE2_NATIVE_HALF_BG", 1) == 0) half_bg_min_width_ = 0;
   half_textures_ = EnvInt("REPIGGLE2_NATIVE_HALF_BG_TEXTURES", 1) != 0;
   present_filter_ = EnvInt("REPIGGLE2_NATIVE_PRESENT_FILTER", 0);
-  if (const char* e = std::getenv("REPIGGLE2_NATIVE_MAIN_SCALE")) {
-    const double v = std::strtod(e, nullptr);
-    if (v >= 1.0 && v <= 2.0) main_scale_ = float(v);
-  }
+  main_scale_ = MainScale();
   {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys_, &props);
@@ -487,7 +491,6 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
       timestamp_mask_ = bits >= 64 ? ~0ull : ((1ull << bits) - 1);
     }
   }
-  if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
   if (!bc_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_ETC2", 1) != 0) {
     etc2_ = Etc2Supported();
     if (etc2_) {
@@ -495,6 +498,8 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
       etc2_threads_ = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
     }
   }
+  // (Before the frame resources: the staging size depends on it.)
+  if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
   {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     const uint64_t ram = pages > 0 && page > 0 ? uint64_t(pages) * uint64_t(page) : (2ull << 30);
@@ -752,11 +757,15 @@ bool VulkanRenderer::CreateFrameResources() {
   }
   UseSlot(0);
 
-  if (!CreateBuffer(kStagingSize,
+  // DXT5 stays blocks with BC3 or ETC2; anything else decodes to RGBA8.
+  const VkDeviceSize staging_size = (bc_ || etc2_) ? kStagingSizeBlocks : kStagingSizeRgba;
+  if (!CreateBuffer(staging_size,
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                     &staging_) ||
       !CreateBuffer(kVertexSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vertices_) ||
-      !CreateBuffer(1280ull * 720 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_)) {
+      // Frame dumps only (REPIGGLE2_NATIVE_DUMP_EVERY).
+      (dump_every_ > 0 &&
+       !CreateBuffer(1280ull * 720 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_))) {
     Log("buffer allocation failed");
     return false;
   }
@@ -2317,6 +2326,26 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
 bool PresentMode() {
   static const bool on = EnvInt("REPIGGLE2_NATIVE_PRESENT", 0) != 0;
   return on;
+}
+
+float MainScale() {
+  static const float scale = [] {
+    const char* e = std::getenv("REPIGGLE2_NATIVE_MAIN_SCALE");
+    const double v = e ? std::strtod(e, nullptr) : 1.0;
+    return (v >= 1.0 && v <= 2.0) ? float(v) : 1.0f;
+  }();
+  return scale;
+}
+
+bool NativePresents() {
+  static const bool on =
+      PresentMode() && EnvInt("REPIGGLE2_NATIVE_OFF", 0) == 0;
+  return on;
+}
+
+void NativeFrameSize(uint32_t* width, uint32_t* height) {
+  *width = uint32_t(std::lround(1280.0 * MainScale()));
+  *height = uint32_t(std::lround(720.0 * MainScale()));
 }
 
 Renderer* Renderer::Get() {

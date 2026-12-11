@@ -339,6 +339,7 @@ endif()
 
 target_include_directories(peggle2 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(REPIGGLE2_NATIVE)
+    target_compile_definitions(peggle2 PRIVATE REPIGGLE2_NATIVE=1)
     target_include_directories(peggle2 PRIVATE "${REPIGGLE2_SHADER_OUT}")
     target_link_libraries(peggle2 PRIVATE Vulkan::Vulkan repiggle2_etcpak ${CMAKE_DL_LIBS})
     # native_present.cpp includes the SDK's Vulkan presenter headers, which

@@ -73,6 +73,9 @@
 #include "repiggle2/thread_dump.h"
 #include "repiggle2/loader_dump.h"
 #include "repiggle2/io_trace.h"
+#if REPIGGLE2_NATIVE
+#include "repiggle2/native/native_renderer.h"
+#endif
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
 
@@ -3257,6 +3260,11 @@ extern "C" REX_FUNC(sub_8261FE50) {
       case kRes1440p: scale = 2.00f; break;
       case kRes4K:    scale = 3.00f; break;
     }
+#if REPIGGLE2_NATIVE
+    // The native renderer picks its own size; an SDK scale below 1 would
+    // only add a downscale of its finished frame.
+    if (repiggle2::native::NativePresents()) scale = 1.0f;
+#endif
     rex::ui::Presenter::SetResolutionScale(scale);
     rex::ui::Presenter::RefreshGuestOutputPaintConfig();
     last_synced_res = res_idx;
@@ -4564,6 +4572,12 @@ class ReXGlueSettingsDialog : public rex::ui::ImGuiDialog {
         ren_scale = 0.75f;
       }
 #endif
+#if REPIGGLE2_NATIVE
+      if (repiggle2::native::NativePresents()) {
+        repiggle2::native::NativeFrameSize(&ren_w, &ren_h);
+        ren_scale = repiggle2::native::MainScale();
+      }
+#endif
 
       int aim_mode_hud = g_opt_mouse_aim.load(std::memory_order_relaxed);
       int menu_mode_hud = g_opt_menu_mode.load(std::memory_order_relaxed);
@@ -5481,6 +5495,18 @@ void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
   config.input_factory = [](bool) { return rex_ios_create_input_system(); };
 #else
   config.gpu_plugin = "xenos";
+#endif
+#if REPIGGLE2_NATIVE
+  if (repiggle2::native::NativePresents()) {
+    // The SDK's 512 MB GPU copy of guest memory goes unused when the native
+    // renderer draws every frame. A locally patched librexgpu-xenos reads
+    // this and allocates a small placeholder instead; the plugin registers
+    // the setting late and takes it from the environment then.
+    setenv("REX_VULKAN_SHARED_MEMORY_PLACEHOLDER", "true", 1);
+    std::fprintf(stderr,
+                 "[RP2-NATIVE] asking the GPU plugin for a placeholder shared "
+                 "memory buffer\n");
+  }
 #endif
   std::string replay_path = REXCVAR_GET(replay_input);
   std::string record_path = REXCVAR_GET(record_input);

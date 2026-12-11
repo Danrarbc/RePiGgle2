@@ -87,6 +87,13 @@ struct PresentTarget {
 
 // Present mode: true if REPIGGLE2_NATIVE_PRESENT=1.
 bool PresentMode();
+// The size native frames are drawn at: 1280x720 times
+// REPIGGLE2_NATIVE_MAIN_SCALE (1.0 to 2.0).
+float MainScale();
+void NativeFrameSize(uint32_t* width, uint32_t* height);
+// True when the native renderer presents every frame (present mode on and
+// REPIGGLE2_NATIVE_OFF not set): the SDK draws nothing itself then.
+bool NativePresents();
 // Present mode: fills in the SDK's device. Implemented in native_present.cpp.
 bool GetSdkDevice(ExternalDevice* out);
 class Renderer;
@@ -113,6 +120,8 @@ class Renderer {
   virtual void EndFrame(const PresentTarget* target = nullptr) = 0;
   // Whether there is a finished frame to present.
   virtual bool HasFrame() const = 0;
+  // The size frames are drawn at: 1280x720 times REPIGGLE2_NATIVE_MAIN_SCALE.
+  virtual void FrameSize(uint32_t* width, uint32_t* height) const = 0;
 };
 
 }  // namespace repiggle2::native

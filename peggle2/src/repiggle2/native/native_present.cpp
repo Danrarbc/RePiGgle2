@@ -246,8 +246,12 @@ void PresentFrame(Renderer* r) {
     return;
   }
   bool ended = false;
+  // The presenter's output image at the size frames are drawn at, so a main
+  // scale above 1 reaches the screen instead of being scaled back to 720p.
+  uint32_t fw = 1280, fh = 720;
+  r->FrameSize(&fw, &fh);
   presenter->RefreshGuestOutput(
-      1280, 720, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& context) {
+      fw, fh, 1280, 720, [&](rex::ui::Presenter::GuestOutputRefreshContext& context) {
         auto& vk_context =
             static_cast<rex::ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(
                 context);
@@ -256,8 +260,8 @@ void PresentFrame(Renderer* r) {
         t.image = vk_context.image();
         t.view = vk_context.image_view();
         t.format = rex::ui::vulkan::VulkanPresenter::kGuestOutputFormat;
-        t.width = 1280;
-        t.height = 720;
+        t.width = fw;
+        t.height = fh;
         t.written_before = vk_context.image_ever_written_previously();
         r->EndFrame(&t);
         ended = true;
