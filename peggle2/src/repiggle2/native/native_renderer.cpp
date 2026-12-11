@@ -300,6 +300,7 @@ class VulkanRenderer final : public Renderer {
   // GPU DXT5 decode (compute): used when DXT5 must become RGBA8 and the
   // device can write RGBA8 storage images.
   bool gpu_dxt_ = false;
+  uint64_t texture_bytes_ = 0;  // texel memory of cached textures (not render targets)
   VkDeviceSize storage_align_ = 256, storage_max_range_ = 0;
   VkDescriptorPool decode_pool_ = VK_NULL_HANDLE;
   uint32_t decodes_this_submit_ = 0;
@@ -1013,13 +1014,20 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     EndRendering();
     Submit(false);  // the old image may still be referenced by recorded draws
     BeginCmd();
+    texture_bytes_ -= uint64_t(e.image.width) * e.image.height *
+                      (e.image.format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
     DestroyImage(&e.image);
   }
   VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (decode && gpu_dxt_) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-  if (!e.image.image && !CreateImage(t.width, t.height, fmt, usage, &e.image)) {
-    LogOnce("teximg", "texture image creation failed");
-    return false;
+  if (!e.image.image) {
+    if (!CreateImage(t.width, t.height, fmt, usage, &e.image)) {
+      LogOnce("teximg", "texture image creation failed");
+      return false;
+    }
+    // BC3 is 1 byte per texel; RGBA8 4; R8 1.
+    texture_bytes_ += uint64_t(t.width) * t.height *
+                      (fmt == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
   }
   const VkDeviceSize bytes = (decode && !gpu) ? VkDeviceSize(t.width) * t.height * 4
                                               : VkDeviceSize(dst_row) * rows;
@@ -1118,9 +1126,10 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
       const double ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       LogOnce("tex-" + std::to_string(key),
-              "texture %08X fmt=%u %ux%u pitch=%u uploaded (%s, %.1f ms)", t.address, t.format,
-              t.width, t.height, t.pitch_texels,
-              t.format != kFmtDxt45 || bc_ ? "raw" : (gpu_dxt_ ? "GPU decode" : "CPU decode"), ms);
+              "texture %08X fmt=%u %ux%u pitch=%u uploaded (%s, %.1f ms; %.0f MB of textures)",
+              t.address, t.format, t.width, t.height, t.pitch_texels,
+              t.format != kFmtDxt45 || bc_ ? "raw" : (gpu_dxt_ ? "GPU decode" : "CPU decode"), ms,
+              double(texture_bytes_) / (1024.0 * 1024.0));
     }
   }
   return &e.image;
