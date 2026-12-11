@@ -157,6 +157,24 @@ void WriteRequests(FILE* f, const char* label, uint32_t at) {
   }
 }
 
+
+// One line per list entry: pointer, vtable, and the words the pump's
+// virtuals read (+0x10..+0x1C; "done" is +0x18 != 0, "failed" its sign).
+void WriteListBrief(FILE* f, const char* label, uint32_t at) {
+  uint32_t b = R32(at), e = R32(at + 4);
+  std::fprintf(f, "   %s [%08X..%08X]:", label, b, e);
+  if (e < b || e - b > 4 * 64) {
+    std::fprintf(f, " (bad)\n");
+    return;
+  }
+  for (uint32_t p = b, n = 0; p < e && n < 12; p += 4, ++n) {
+    const uint32_t o = R32(p);
+    std::fprintf(f, " {%08X vt=%08X %08X %08X %08X %08X}", o, R32(o), R32(o + 0x10),
+                 R32(o + 0x14), R32(o + 0x18), R32(o + 0x1C));
+  }
+  std::fprintf(f, "\n");
+}
+
 }  // namespace
 
 void WriteLoaderState(FILE* f, uint32_t cs_address, uint32_t resource_id) {
@@ -180,6 +198,7 @@ void WriteLoaderState(FILE* f, uint32_t cs_address, uint32_t resource_id) {
   WriteRequests(f, "in flight (+100)", loader + 100);
 
   const uint32_t items = R32(loader + 60);
+  uint32_t watch_item = 0;
   if (resource_id & 0x10000000u) {
     const uint32_t table = R32(loader + 16);
     const uint32_t idx = resource_id & 0x0FFFFFFFu;
@@ -194,10 +213,27 @@ void WriteLoaderState(FILE* f, uint32_t cs_address, uint32_t resource_id) {
       if (item_index < 100000) {
         const int32_t status = static_cast<int32_t>(R32(items + item_index * 144u + 28));
         WriteItem(f, items, item_index, status != 3);
+        if (status != 3 && !watch_item) watch_item = items + item_index * 144u;
       }
     }
   } else if (resource_id < 100000) {
     WriteItem(f, items, resource_id, true);
+    watch_item = items + resource_id * 144u;
+  }
+
+  // Over half a second: does the loader still move (livelock) or not at all?
+  std::fprintf(f, "  Snapshots (25 ms apart):\n");
+  for (int i = 0; i < 20; ++i) {
+    std::fprintf(f, "  [%2d] cs lock=%d rec=%d owner=%08X | loader+8=%u | item status=%d +0x24=%08X\n",
+                 i, static_cast<int32_t>(R32(cs_address + 16)),
+                 static_cast<int32_t>(R32(cs_address + 20)), R32(cs_address + 24), R8(loader + 8),
+                 watch_item ? static_cast<int32_t>(R32(watch_item + 28)) : -99,
+                 watch_item ? R32(watch_item + 0x24) : 0);
+    WriteListBrief(f, "pending  ", loader + 84);
+    WriteListBrief(f, "in flight", loader + 100);
+    WriteListBrief(f, "+72      ", loader + 72);
+    std::fflush(f);
+    usleep(25000);
   }
   std::fflush(f);
 }
