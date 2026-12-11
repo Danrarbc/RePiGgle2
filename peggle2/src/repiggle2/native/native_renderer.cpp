@@ -352,7 +352,17 @@ class VulkanRenderer final : public Renderer {
     uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
     DrawDesc d;
     std::vector<uint32_t> verts;
+    uint64_t part[5] = {};  // hashes: header, vs_c, ps_c, vertices, textures
   };
+  // Per resolve address: the previous held-back pass's ops (for finding
+  // what changed between frames), and per op index and part, how often it
+  // differed from the previous frame.
+  std::unordered_map<uint32_t, std::vector<CapturedOp>> prev_ops_;
+  struct DiffCount {
+    uint64_t compared = 0, differ[5] = {};
+  };
+  std::unordered_map<uint32_t, std::vector<DiffCount>> diff_counts_;
+  void CompareWithPrevious(uint32_t dest);
   bool skip_unchanged_ = true;
   bool capturing_ = false;
   Image* capture_rt_ = nullptr;
@@ -1634,6 +1644,65 @@ void VulkanRenderer::FlushCapture() {
   vp_h_ = h;
 }
 
+// Which parts of which ops differ from the previous pass resolved to dest.
+// The first few differences in vertices or constants are logged in detail.
+void VulkanRenderer::CompareWithPrevious(uint32_t dest) {
+  std::vector<CapturedOp>& prev = prev_ops_[dest];
+  std::vector<DiffCount>& counts = diff_counts_[dest];
+  if (counts.size() < capture_ops_.size()) counts.resize(capture_ops_.size());
+  static int detail_logs = 0;
+  if (!prev.empty()) {
+    for (size_t i = 0; i < capture_ops_.size(); ++i) {
+      const CapturedOp& a = capture_ops_[i];
+      DiffCount& c = counts[i];
+      ++c.compared;
+      if (i >= prev.size()) {
+        for (uint64_t& x : c.differ) ++x;
+        continue;
+      }
+      const CapturedOp& b = prev[i];
+      for (int k = 0; k < 5; ++k) {
+        if (a.clear != b.clear || (k == 0 && (a.argb != b.argb)) || a.part[k] != b.part[k]) {
+          ++c.differ[k];
+        }
+      }
+      if (detail_logs < 12 && !a.clear && !b.clear) {
+        if (a.part[1] != b.part[1]) {
+          ++detail_logs;
+          for (int j = 0; j < 16; ++j) {
+            if (a.d.vs_c[j] != b.d.vs_c[j]) {
+              Log("pass to %08X op %zu: vs_c[%d] %g -> %g", dest, i, j, b.d.vs_c[j], a.d.vs_c[j]);
+            }
+          }
+        }
+        if (a.part[2] != b.part[2]) {
+          ++detail_logs;
+          for (int j = 0; j < 20; ++j) {
+            if (a.d.ps_c[j] != b.d.ps_c[j]) {
+              Log("pass to %08X op %zu: ps_c[%d] %g -> %g", dest, i, j, b.d.ps_c[j], a.d.ps_c[j]);
+            }
+          }
+        }
+        if (a.part[3] != b.part[3] && a.verts.size() == b.verts.size()) {
+          ++detail_logs;
+          int shown = 0;
+          const size_t stride = a.d.stride / 4;
+          for (size_t j = 0; j < a.verts.size() && shown < 4; ++j) {
+            if (a.verts[j] == b.verts[j]) continue;
+            float fa, fb;
+            std::memcpy(&fa, &a.verts[j], 4);
+            std::memcpy(&fb, &b.verts[j], 4);
+            Log("pass to %08X op %zu: vertex %zu dword %zu %08X (%g) -> %08X (%g)", dest, i,
+                j / stride, j % stride, b.verts[j], fb, a.verts[j], fa);
+            ++shown;
+          }
+        }
+      }
+    }
+  }
+  prev = capture_ops_;
+}
+
 bool VulkanRenderer::CaptureCovers(uint32_t w, uint32_t h) const {
   if (capture_ops_.empty() || !capture_ops_.front().clear) return false;
   const CapturedOp& c = capture_ops_.front();
@@ -1733,18 +1802,19 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
     const size_t dwords = size_t(d.vertex_count) * (d.stride / 4);
     op.verts.assign(d.vertices, d.vertices + dwords);
     op.d.vertices = nullptr;
-    uint64_t h = capture_hash_;
     const uint32_t key[10] = {2u, vp_x_, vp_y_, vp_w_, vp_h_, uint32_t(d.ps), d.topology,
                               d.vertex_count, d.stride, d.blend};
-    h = Fnv(reinterpret_cast<const uint8_t*>(key), sizeof(key), h);
-    h = Fnv(reinterpret_cast<const uint8_t*>(d.vs_c), sizeof(d.vs_c), h);
-    h = Fnv(reinterpret_cast<const uint8_t*>(d.ps_c), sizeof(d.ps_c), h);
-    h = Fnv(reinterpret_cast<const uint8_t*>(op.verts.data()), dwords * 4, h);
+    op.part[0] = Fnv(reinterpret_cast<const uint8_t*>(key), sizeof(key));
+    op.part[1] = Fnv(reinterpret_cast<const uint8_t*>(d.vs_c), sizeof(d.vs_c));
+    op.part[2] = Fnv(reinterpret_cast<const uint8_t*>(d.ps_c), sizeof(d.ps_c));
+    op.part[3] = Fnv(reinterpret_cast<const uint8_t*>(op.verts.data()), dwords * 4);
+    uint64_t th = 0;
     for (int i = 0; i < d.tex_count && i < 3; ++i) {
       const uint64_t tk = TextureContentKey(d.tex[i]);
-      h = Fnv(reinterpret_cast<const uint8_t*>(&tk), 8, h);
+      th = Fnv(reinterpret_cast<const uint8_t*>(&tk), 8, th);
     }
-    capture_hash_ = h;
+    op.part[4] = th;
+    capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(op.part), sizeof(op.part), capture_hash_);
     capture_ops_.push_back(std::move(op));
     return;
   }
@@ -1888,6 +1958,7 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
       return;
     }
     ++stat_held_;
+    if (stats_frames_ > 0 && !is_frame) CompareWithPrevious(dest_address);
     const uint64_t pass_hash = capture_hash_;
     FlushCapture();
     if (reproducible) {
@@ -2099,6 +2170,23 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
     stat_clear_passes_ = stat_copies_ = stat_direct_ = 0;
     Log("  held-back passes %.2f, skipped as unchanged %.2f per frame", stat_held_ / n,
         stat_skipped_ / n);
+    for (auto& kv : diff_counts_) {
+      std::string line;
+      for (size_t i = 0; i < kv.second.size(); ++i) {
+        DiffCount& c = kv.second[i];
+        if (!c.compared) continue;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), " %zu:%s%s%s%s%s", i,
+                      c.differ[0] ? "H" : "", c.differ[1] ? "V" : "", c.differ[2] ? "P" : "",
+                      c.differ[3] ? "X" : "", c.differ[4] ? "T" : "");
+        line += buf;
+        c = DiffCount{};
+      }
+      if (!line.empty()) {
+        Log("  pass to %08X, ops changed since last frame (H header, V vs consts, P ps consts, "
+            "X vertices, T textures):%s", kv.first, line.c_str());
+      }
+    }
     stat_held_ = stat_skipped_ = 0;
     if (stat_gpu_samples_) {
       Log("  GPU per frame: main-target passes %.2f, other passes %.2f, resolves %.2f, "
