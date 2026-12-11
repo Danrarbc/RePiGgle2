@@ -353,6 +353,7 @@ class VulkanRenderer final : public Renderer {
     DrawDesc d;
     std::vector<uint32_t> verts;
     uint64_t part[5] = {};  // hashes: header, vs_c, ps_c, vertices, textures
+    double pixels = 0.0;    // estimated, when stats are on
   };
   // Per resolve address: the previous held-back pass's ops (for finding
   // what changed between frames), and per op index and part, how often it
@@ -360,6 +361,7 @@ class VulkanRenderer final : public Renderer {
   std::unordered_map<uint32_t, std::vector<CapturedOp>> prev_ops_;
   struct DiffCount {
     uint64_t compared = 0, differ[5] = {};
+    double pixels = 0.0;
   };
   std::unordered_map<uint32_t, std::vector<DiffCount>> diff_counts_;
   void CompareWithPrevious(uint32_t dest);
@@ -1656,6 +1658,7 @@ void VulkanRenderer::CompareWithPrevious(uint32_t dest) {
       const CapturedOp& a = capture_ops_[i];
       DiffCount& c = counts[i];
       ++c.compared;
+      c.pixels += a.clear ? 0.0 : a.pixels;
       if (i >= prev.size()) {
         for (uint64_t& x : c.differ) ++x;
         continue;
@@ -1801,6 +1804,7 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
     op.d = d;
     const size_t dwords = size_t(d.vertex_count) * (d.stride / 4);
     op.verts.assign(d.vertices, d.vertices + dwords);
+    if (stats_frames_ > 0) op.pixels = EstimatePixels(d);
     op.d.vertices = nullptr;
     const uint32_t key[10] = {2u, vp_x_, vp_y_, vp_w_, vp_h_, uint32_t(d.ps), d.topology,
                               d.vertex_count, d.stride, d.blend};
@@ -1960,8 +1964,19 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
     ++stat_held_;
     if (stats_frames_ > 0 && !is_frame) {
       static int held_logs = 0;
-      if (held_logs < 40 && frame_ > 2000) {
+      if (held_logs < 3 && frame_ > 2400) {
         ++held_logs;
+        for (size_t i = 0; i < capture_ops_.size(); ++i) {
+          const CapturedOp& op = capture_ops_[i];
+          if (op.clear) {
+            Log("  op %zu: clear %08X", i, op.argb);
+          } else {
+            Log("  op %zu: blend %08X, %u verts, texture %08X %ux%u, ~%.2f Mpix", i, op.d.blend,
+                op.d.vertex_count, op.d.tex_count ? op.d.tex[0].address : 0u,
+                op.d.tex_count ? op.d.tex[0].width : 0u, op.d.tex_count ? op.d.tex[0].height : 0u,
+                op.pixels / 1e6);
+          }
+        }
         auto pv = prev_ops_.find(dest_address);
         Log("held pass frame %llu: rt %ux%u -> %08X %ux%u, %zu ops (previous for this address: "
             "%zd), reproducible %d, first op %s",
@@ -2189,15 +2204,16 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
         DiffCount& c = kv.second[i];
         if (!c.compared) continue;
         char buf[96];
-        std::snprintf(buf, sizeof(buf), " %zu:%s%s%s%s%s", i,
+        std::snprintf(buf, sizeof(buf), " %zu:%s%s%s%s%s(%.2f)", i,
                       c.differ[0] ? "H" : "", c.differ[1] ? "V" : "", c.differ[2] ? "P" : "",
-                      c.differ[3] ? "X" : "", c.differ[4] ? "T" : "");
+                      c.differ[3] ? "X" : "", c.differ[4] ? "T" : "",
+                      c.pixels / double(c.compared) / 1e6);
         line += buf;
         c = DiffCount{};
       }
       if (!line.empty()) {
         Log("  pass to %08X, ops changed since last frame (H header, V vs consts, P ps consts, "
-            "X vertices, T textures):%s", kv.first, line.c_str());
+            "X vertices, T textures; Mpix drawn):%s", kv.first, line.c_str());
       }
     }
     stat_held_ = stat_skipped_ = 0;
