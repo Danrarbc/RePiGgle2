@@ -57,6 +57,8 @@ Done when: menus, a level, Fever and a video look right and run at 60 on x86-64.
 
 **2b status: done.** On the RX 6600 XT: menus, a level, Extreme Fever and a character video look right with no flicker, at 60 fps (host frame time p50 16.6 ms). The SDK's counters read `GpuSwap=0 Draws=0 Res=0` for the whole run. Two fixes were needed along the way: the SDK UI library is built with `REX_HAS_FIDELITYFX_SDK=1`, which changes the presenter layout, so it must be defined before including those headers; and `VdSwap` calls `set_skip_gpu_draw(false)` every frame, which cleared the skip flag, so that vtable slot is redirected (`native_present.cpp`).
 
+GPU load, same input replay (menus, a level with Beat Level Instantly, Fever, a video; 155 s, 1 s samples of the driver's busy %): native present mode averaged 9.9% (p90 17%, max 24%), the SDK path alone (`REPIGGLE2_NATIVE_OFF=1`) 17.8% (p90 28%, max 35%), about 45% less, and lower in every 20 s window. Both held 60 fps. Busy % is measured at whatever clock the GPU picked, so it is a rough guide, not a work count.
+
 Carried into Phase 3:
 - Hitches of 34 ms (up to ~130 ms guest time) when large DXT5 atlases (up to 4096x4096) first load: CPU decode plus a blocking upload. Decode off the frame, or upload without waiting.
 - The empty texture slot (format 0) seen once per run; it falls back to white.
