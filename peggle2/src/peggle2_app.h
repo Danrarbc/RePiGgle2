@@ -16,7 +16,11 @@ class Peggle2App : public rex::ReXApp {
 
   static std::unique_ptr<rex::ui::WindowedApp> Create(
       rex::ui::WindowedAppContext& ctx) {
-    return std::unique_ptr<Peggle2App>(new Peggle2App(ctx, "peggle2",
+    // RePiGgle2: its own app name, so its saves, achievements and shader
+    // cache live in <XDG data>/repiggle2 instead of sharing the main
+    // recomp's peggle2 folder. Config files keep the peggle2.toml and
+    // peggle2_settings.ini names (they are found next to the executable).
+    return std::unique_ptr<Peggle2App>(new Peggle2App(ctx, "repiggle2",
         PPCImageConfig));
   }
 
