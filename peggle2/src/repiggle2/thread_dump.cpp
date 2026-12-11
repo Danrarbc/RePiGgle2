@@ -224,6 +224,107 @@ void WriteAllThreadStacks(FILE* f, unsigned main_tid) {
   std::fflush(f);
 }
 
+// ---------------------------------------------------------------------------
+// Sampling profiler, REPIGGLE2_PROFILE="start_s,duration_s" (e.g. "90,20").
+// Samples the native stacks of the main guest thread, the GPU command thread,
+// the Wwise threads and the host main thread about 100 times a second. The
+// samples are wall-clock: a thread that is waiting shows where it waits.
+// Writes every distinct stack with its count to <dir>/repiggle2_profile.txt;
+// addresses are module+offset, named offline with the unstripped build.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct ProfTarget {
+  unsigned tid = 0;
+  std::string name;
+  std::map<std::vector<uintptr_t>, unsigned> stacks;
+  unsigned samples = 0;
+  unsigned missed = 0;
+};
+
+void RunProfiler(std::string out_path, int start_s, int dur_s) {
+  std::this_thread::sleep_for(std::chrono::seconds(start_s));
+  const unsigned self = CurrentKernelTid();
+  const unsigned pid = static_cast<unsigned>(getpid());
+  std::vector<ProfTarget> targets;
+  for (unsigned tid : ListThreads()) {
+    if (tid == self) continue;
+    const std::string comm =
+        ReadSmallFile("/proc/self/task/" + std::to_string(tid) + "/comm");
+    const bool want = tid == pid || comm.rfind("Main XThread", 0) == 0 ||
+                      comm.rfind("GPU Commands", 0) == 0 || comm.rfind("AK::", 0) == 0 ||
+                      comm.rfind("Audio Worker", 0) == 0 || comm.rfind("XThread", 0) == 0;
+    if (want) {
+      ProfTarget t;
+      t.tid = tid;
+      t.name = comm;
+      targets.push_back(std::move(t));
+    }
+  }
+  std::printf("[RP2-PROFILE] sampling %zu threads\n", targets.size());
+  std::fflush(stdout);
+  void* pcs[kMaxFrames];
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(dur_s);
+  auto next = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() < end) {
+    for (auto& t : targets) {
+      int n;
+      {
+        std::lock_guard<std::mutex> lock(g_dump_mutex);
+        n = CaptureThread(t.tid, pcs);
+      }
+      if (n < 0) {
+        ++t.missed;
+        continue;
+      }
+      // Frame 0 is the handler and frame 1 the signal trampoline.
+      std::vector<uintptr_t> key;
+      for (int i = 2; i < n; ++i) key.push_back(reinterpret_cast<uintptr_t>(pcs[i]));
+      ++t.stacks[key];
+      ++t.samples;
+    }
+    next += std::chrono::milliseconds(10);
+    std::this_thread::sleep_until(next);
+  }
+  FILE* f = std::fopen(out_path.c_str(), "w");
+  if (!f) return;
+  std::fprintf(f, "RePiGgle2 profile: %d s starting at %d s, wall-clock samples every 10 ms\n",
+               dur_s, start_s);
+  for (auto& t : targets) {
+    std::fprintf(f, "\n=== thread %u \"%s\": %u samples, %u missed, %zu distinct stacks\n",
+                 t.tid, t.name.c_str(), t.samples, t.missed, t.stacks.size());
+    std::vector<std::pair<unsigned, const std::vector<uintptr_t>*>> order;
+    for (auto& kv : t.stacks) order.push_back({kv.second, &kv.first});
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (auto& [count, stack] : order) {
+      std::fprintf(f, "-- %u\n", count);
+      void* frames[kMaxFrames];
+      for (size_t i = 0; i < stack->size(); ++i) frames[i] = reinterpret_cast<void*>((*stack)[i]);
+      WriteFrames(f, frames, static_cast<int>(stack->size()), 0);
+    }
+  }
+  std::fclose(f);
+  std::printf("[RP2-PROFILE] wrote %s\n", out_path.c_str());
+  std::fflush(stdout);
+}
+
+}  // namespace
+
+void StartProfilerFromEnv(const char* out_dir) {
+  const char* v = std::getenv("REPIGGLE2_PROFILE");
+  if (!v || !*v) return;
+  int start_s = 90;
+  int dur_s = 20;
+  std::sscanf(v, "%d,%d", &start_s, &dur_s);
+  InstallThreadDumpHandler();
+  std::string path = std::string(out_dir && *out_dir ? out_dir : ".") + "/repiggle2_profile.txt";
+  std::printf("[RP2-PROFILE] will sample for %d s starting at %d s -> %s\n", dur_s, start_s,
+              path.c_str());
+  std::fflush(stdout);
+  std::thread(RunProfiler, std::move(path), start_s, dur_s).detach();
+}
+
 }  // namespace repiggle2
 
 #else  // !__linux__
@@ -232,6 +333,7 @@ namespace repiggle2 {
 void InstallThreadDumpHandler() {}
 void WriteAllThreadStacks(FILE*, unsigned) {}
 unsigned CurrentKernelTid() { return 0; }
+void StartProfilerFromEnv(const char*) {}
 }  // namespace repiggle2
 
 #endif

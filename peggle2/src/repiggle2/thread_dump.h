@@ -16,6 +16,10 @@ void InstallThreadDumpHandler();
 // Takes up to a few seconds. Does nothing outside Linux.
 void WriteAllThreadStacks(FILE* f, unsigned main_tid);
 
+// If REPIGGLE2_PROFILE="start_s,duration_s" is set, starts a background
+// sampling profiler that writes out_dir/repiggle2_profile.txt. Linux only.
+void StartProfilerFromEnv(const char* out_dir);
+
 // The calling thread's kernel thread id (0 outside Linux).
 unsigned CurrentKernelTid();
 
