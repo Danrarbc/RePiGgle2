@@ -227,10 +227,11 @@ void Etc2DiskCache::Flush() {
 }
 
 std::string DefaultEtc2CacheDir() {
-  if (const char* v = std::getenv("REPIGGLE2_NATIVE_TEXCACHE"); v && *v) {
-    if (!std::strcmp(v, "off") || !std::strcmp(v, "0")) return {};
-    return v;
+  const char* setting = std::getenv("REPIGGLE2_NATIVE_TEXCACHE");
+  if (!setting || !*setting || !std::strcmp(setting, "off") || !std::strcmp(setting, "0")) {
+    return {};
   }
+  if (std::strcmp(setting, "on") && std::strcmp(setting, "1")) return setting;
   if (const char* v = std::getenv("RECOMPLAUNCHER_DATA"); v && *v) {
     return std::string(v) + "/cache/etc2";
   }

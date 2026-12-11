@@ -21,8 +21,9 @@
 //   REPIGGLE2_NATIVE_ETC2        1 (default) transcodes DXT5 to ETC2 where the
 //                                device samples ETC2 but not BC3 (the Pi): a
 //                                quarter of the memory of RGBA8; 0 turns it off
-//   REPIGGLE2_NATIVE_TEXCACHE    folder for transcoded ETC2 textures, or "off"
-//                                (default: see DefaultEtc2CacheDir)
+//   REPIGGLE2_NATIVE_TEXCACHE    keep transcoded ETC2 textures on disk: a folder,
+//                                or "on" for the default one (default off: see
+//                                DefaultEtc2CacheDir)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
 //                                RAM); textures not drawn recently are freed
 //                                past it, and any unused for 1800 frames

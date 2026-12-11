@@ -82,8 +82,11 @@ First Pi 4 (2 GB) results, Batocera 44, same input replay as on x86 (156 s):
 
 - Measure frame time (CPU and V3D) and memory on the Pi. First numbers are under Phase 3.
 - The level-load hang above.
-- Memory headroom: **ETC2 done** (`fdc4ead`): DXT5 is transcoded once with etcpak and cached on disk. First Pi run: 15 atlases took 1.9 s to transcode in total (largest 4096x4096 170-280 ms each).
+- Memory headroom: **ETC2 done** (`fdc4ead`): DXT5 is transcoded with etcpak when first drawn. First Pi run: 15 atlases took 1.9 s to transcode in total (largest 4096x4096 170-280 ms each). The disk cache turned out slower than transcoding on the Pi (a 4096x4096 file read back in about 390 ms from the SD card, against about 220 ms to transcode), so it is off by default.
 - That run also showed the replay uses 30 atlases (as the x86 log does), not 4: on the Pi the RGBA8 runs had quietly failed to allocate the other 26, which drew blank. Even as ETC2 the 30 come to about 270 MB, and the renderer never freed a texture. **Eviction added:** textures past a budget (1/16 of RAM) are freed least recently drawn first, as are textures unused for 1800 frames and any whose memory the game has loaded another texture into; a failed image allocation evicts and retries.
+- Pi run with ETC2 and eviction (`d11ed55`): all 29 atlases the replay reached were drawn; texture memory held at the 115 MB budget (27 frees: 22 over budget, 3 reused memory, 2 idle); 23 fps median (p10 20); GPU render queue 55% busy; MemAvailable low point 74 MB, RSS up to 612 MB. 25 of the uploads were disk-cache reads, which stall the game thread.
+- Three runs before that died about 30 s in (SIGSEGV twice, SIGBUS once), re-raised by the SDK's SEH emulation with no record; the run with crash reports added (`d11ed55`) did not crash. Crash reports now go to `data/peggle2_crash.log`, SIGBUS included.
+- The replay drifts on the Pi: slower loads mean more controller polls on loading screens, so after Extreme Fever the inputs land early and the second level (with its video) isn't reached. Next: sync replays to screens rather than poll counts.
 - Fix what the measurements show.
 
 ## Rules for this repo

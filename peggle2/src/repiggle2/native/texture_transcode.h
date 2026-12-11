@@ -55,9 +55,11 @@ class Etc2DiskCache {
   unsigned pending_ = 0;
 };
 
-// The default cache folder: $REPIGGLE2_NATIVE_TEXCACHE, else
-// $RECOMPLAUNCHER_DATA/cache/etc2, else $XDG_CACHE_HOME/repiggle2/etc2, else
-// ~/.cache/repiggle2/etc2. "off" or "0" turns it off.
+// The cache folder, or empty (off). Off by default: on the Pi's SD card,
+// reading a transcoded texture back (about 40 MB/s) takes about twice as long
+// as transcoding it again. REPIGGLE2_NATIVE_TEXCACHE=<folder> turns it on;
+// "on" or "1" uses $RECOMPLAUNCHER_DATA/cache/etc2, else
+// $XDG_CACHE_HOME/repiggle2/etc2, else ~/.cache/repiggle2/etc2.
 std::string DefaultEtc2CacheDir();
 
 }  // namespace repiggle2::native
