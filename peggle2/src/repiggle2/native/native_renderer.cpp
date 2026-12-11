@@ -8,7 +8,7 @@
 //
 // Environment:
 //   REPIGGLE2_NATIVE_DUMP_EVERY  write the frame as a PPM every N frames
-//                                (default 600, 0 = off; at most 40 files)
+//                                (default 0 = off; at most 40 files)
 //   REPIGGLE2_NATIVE_HALF_PIXEL  1 (default) shifts by half a pixel so the
 //                                game's D3D9-style -0.5 offsets land on
 //                                pixel edges; 0 turns it off
