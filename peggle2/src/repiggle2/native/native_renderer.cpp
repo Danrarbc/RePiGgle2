@@ -61,6 +61,7 @@
 #include <memory>
 
 #include <unistd.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -215,6 +216,10 @@ class VulkanRenderer final : public Renderer {
   void Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h, bool is_frame) override;
   void EndFrame(const PresentTarget* target) override;
   bool HasFrame() const override { return front_address_ != 0; }
+  void RequestScreenshot(const std::string& path) override {
+    std::lock_guard<std::mutex> lock(shot_mutex_);
+    shot_path_ = path;
+  }
   void FrameSize(uint32_t* width, uint32_t* height) const override {
     NativeFrameSize(width, height);
   }
@@ -236,7 +241,7 @@ class VulkanRenderer final : public Renderer {
 
   // Per-frame command flow.
   void BeginCmd();
-  void Submit(bool dump);
+  void Submit(bool dump, const std::string& shot = std::string());
   void SubmitAndWaitIdle();  // before destroying something recorded work may use
   void Flush();
   void WaitSlot(int i);       // wait for slot i's submission and reset its pools
@@ -422,6 +427,9 @@ class VulkanRenderer final : public Renderer {
   uint32_t front_address_ = 0;
   uint64_t frame_ = 0;
   int dumps_written_ = 0;
+  // RequestScreenshot: written at the end of the next frame.
+  std::mutex shot_mutex_;
+  std::string shot_path_;
   int dump_every_ = 0;
   bool half_pixel_ = true;
   int dxt_swap_ = 0;
@@ -977,21 +985,44 @@ void VulkanRenderer::BeginCmd() {
   cmd_open_ = true;
 }
 
-void VulkanRenderer::Submit(bool dump) {
+void VulkanRenderer::Submit(bool dump, const std::string& shot) {
   if (!cmd_open_) return;
   EndRendering();
   Image* front = nullptr;
+  uint32_t fw = 0, fh = 0;  // the frame's part of front
   if (dump) {
-    auto it = resolved_.find(front_address_);
-    if (it != resolved_.end() && it->second.width * it->second.height * 4 <= readback_.size) {
+    // The image that was presented: the frame's render target (direct
+    // present) or the frame resolve.
+    if (front_rt_ && front_rt_->image) {
+      front = front_rt_;
+      fw = front_w_;
+      fh = front_h_;
+    } else if (auto it = resolved_.find(front_address_); it != resolved_.end()) {
       front = &it->second;
+      fw = front->width;
+      fh = front->height;
+    }
+    const VkDeviceSize need = VkDeviceSize(fw) * fh * 4;
+    if (front && readback_.size < need) {
+      // Grown (or first made) on demand: only frame dumps use it.
+      if (readback_.buffer) {
+        vkUnmapMemory(device_, readback_.memory);
+        vkDestroyBuffer(device_, readback_.buffer, nullptr);
+        vkFreeMemory(device_, readback_.memory, nullptr);
+        readback_ = Buffer{};
+      }
+      if (!CreateBuffer(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_)) front = nullptr;
+    }
+    if (front && fw && fh) {
       Transition(*front, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
       VkBufferImageCopy r{};
       r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      r.imageExtent = {front->width, front->height, 1};
+      r.imageExtent = {fw, fh, 1};
       vkCmdCopyImageToBuffer(cmd_, front->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                              readback_.buffer, 1, &r);
       Transition(*front, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    } else {
+      front = nullptr;
     }
   }
   Mark(kMarkTail);
@@ -1010,24 +1041,41 @@ void VulkanRenderer::Submit(bool dump) {
   decodes_this_submit_ = 0;
 
   if (front) {
-    char name[64];
-    std::snprintf(name, sizeof(name), "repiggle2_native-f%06llu.ppm",
+    // Screenshots are written at half size (enough to recognise a level);
+    // periodic dumps at full size.
+    const bool half = !shot.empty();
+    const int ri = front->format == VK_FORMAT_B8G8R8A8_UNORM ? 2 : 0, bi = 2 - ri;
+    char periodic[64];
+    std::snprintf(periodic, sizeof(periodic), "repiggle2_native-f%06llu.ppm",
                   static_cast<unsigned long long>(frame_));
+    const char* name = half ? shot.c_str() : periodic;
+    const uint32_t ow = half ? fw / 2 : fw, oh = half ? fh / 2 : fh;
     if (FILE* f = std::fopen(name, "wb")) {
-      std::fprintf(f, "P6\n%u %u\n255\n", front->width, front->height);
-      std::vector<uint8_t> row(front->width * 3);
-      for (uint32_t y = 0; y < front->height; ++y) {
-        const uint8_t* src = readback_.map + size_t(y) * front->width * 4;
-        for (uint32_t x = 0; x < front->width; ++x) {
-          row[x * 3 + 0] = src[x * 4 + 0];
-          row[x * 3 + 1] = src[x * 4 + 1];
-          row[x * 3 + 2] = src[x * 4 + 2];
+      std::fprintf(f, "P6\n%u %u\n255\n", ow, oh);
+      std::vector<uint8_t> row(size_t(ow) * 3);
+      for (uint32_t y = 0; y < oh; ++y) {
+        for (uint32_t x = 0; x < ow; ++x) {
+          if (half) {
+            const uint8_t* a = readback_.map + (size_t(2 * y) * fw + 2 * x) * 4;
+            const uint8_t* b = a + size_t(fw) * 4;
+            for (int c = 0; c < 3; ++c) {
+              const int k = c == 0 ? ri : c == 2 ? bi : 1;
+              row[x * 3 + c] = uint8_t((a[k] + a[4 + k] + b[k] + b[4 + k] + 2) / 4);
+            }
+          } else {
+            const uint8_t* p = readback_.map + (size_t(y) * fw + x) * 4;
+            row[x * 3 + 0] = p[ri];
+            row[x * 3 + 1] = p[1];
+            row[x * 3 + 2] = p[bi];
+          }
         }
         std::fwrite(row.data(), 1, row.size(), f);
       }
       std::fclose(f);
-      ++dumps_written_;
+      if (!half) ++dumps_written_;
       Log("wrote %s", name);
+    } else {
+      Log("couldn't write %s", name);
     }
   }
 }
@@ -2288,10 +2336,16 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
       EvictTexture(victim, "unused for 1800 frames");
     }
   }
-  const bool dump = dump_every_ > 0 && dumps_written_ < kMaxDumps && front_address_ &&
-                    (frame_ % uint64_t(dump_every_)) == 0;
+  std::string shot;
+  {
+    std::lock_guard<std::mutex> lock(shot_mutex_);
+    shot.swap(shot_path_);
+  }
+  const bool dump = !shot.empty() ||
+                    (dump_every_ > 0 && dumps_written_ < kMaxDumps && front_address_ &&
+                     (frame_ % uint64_t(dump_every_)) == 0);
   if (target) RecordPresent(*target);
-  if (cmd_open_) Submit(dump);
+  if (cmd_open_) Submit(dump, shot);
   if (stats_frames_ > 0 && frame_ % uint64_t(stats_frames_) == 0) {
     const auto now = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(now - stat_t0_).count();

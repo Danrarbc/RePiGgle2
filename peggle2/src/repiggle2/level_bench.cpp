@@ -19,7 +19,12 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
+
 #include "../cheats.h"
+#if REPIGGLE2_NATIVE
+#include "native/native_renderer.h"
+#endif
 #include "../rex_engine_monitor.h"
 
 namespace repiggle2::bench {
@@ -66,6 +71,8 @@ size_t g_count = ~size_t(0);
 size_t g_end = 0;  // one past the last level index to run
 std::string g_filter;
 std::vector<std::string> g_summary;
+std::string g_shot_dir = "bench-shots";
+bool g_shot_taken = false;
 
 uint64_t NowMs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -150,6 +157,8 @@ bool Enabled() {
     if (const char* s = std::getenv("REPIGGLE2_BENCH_START")) g_next = size_t(std::max(0, atoi(s)));
     if (const char* s = std::getenv("REPIGGLE2_BENCH_COUNT")) g_count = size_t(std::max(1, atoi(s)));
     if (const char* s = std::getenv("REPIGGLE2_BENCH_FILTER")) g_filter = s;
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_SHOTS")) g_shot_dir = s;
+    if (!g_shot_dir.empty()) ::mkdir(g_shot_dir.c_str(), 0755);
     std::fprintf(stderr, "[RP2-BENCH] on: %d s per level, start %zu\n", g_seconds, g_next);
     return true;
   }();
@@ -242,6 +251,7 @@ void Tick(uint64_t now) {
           g_summary.push_back(line);
           Enter(Stage::kMeasure, now);
           g_last_fire_ms = now;
+          g_shot_taken = false;
         } else {
           std::fprintf(stderr, "[RP2-BENCH] the replay's level is ready: starting the run\n");
           Enter(Stage::kPause, now);
@@ -253,6 +263,23 @@ void Tick(uint64_t now) {
       break;
 
     case Stage::kMeasure:
+#if REPIGGLE2_NATIVE
+      // One screenshot per level, to check the level shown is the one asked
+      // for (REPIGGLE2_BENCH_SHOTS: folder, default bench-shots; empty: none).
+      if (!g_shot_taken && !g_shot_dir.empty() && in_stage >= 5000) {
+        g_shot_taken = true;
+        if (auto* r = repiggle2::native::Renderer::Get()) {
+          std::string base_name = g_levels[g_current].file;
+          for (char& c : base_name) {
+            if (c == '/' || c == '\\') c = '_';
+          }
+          char path[512];
+          std::snprintf(path, sizeof path, "%s/%03d-%s.ppm", g_shot_dir.c_str(), g_current,
+                        base_name.c_str());
+          r->RequestScreenshot(path);
+        }
+      }
+#endif
       if (in_stage >= uint64_t(g_seconds) * 1000) {
         std::fprintf(stderr, "[RP2-BENCH] level %d: measure end\n", g_current);
         if (g_next >= g_end) {

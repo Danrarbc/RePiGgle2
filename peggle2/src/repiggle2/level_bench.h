@@ -9,6 +9,8 @@
 //   REPIGGLE2_BENCH_START   first level index (default 0)
 //   REPIGGLE2_BENCH_COUNT   levels to run (default all)
 //   REPIGGLE2_BENCH_FILTER  only level files containing this text
+//   REPIGGLE2_BENCH_SHOTS   folder for one screenshot per level, taken 5 s in
+//                           (default bench-shots; empty: no screenshots)
 #pragma once
 
 #include <cstdint>

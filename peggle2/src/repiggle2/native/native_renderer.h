@@ -21,6 +21,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 #include <functional>
 
 namespace repiggle2::native {
@@ -122,6 +123,8 @@ class Renderer {
   virtual bool HasFrame() const = 0;
   // The size frames are drawn at: 1280x720 times REPIGGLE2_NATIVE_MAIN_SCALE.
   virtual void FrameSize(uint32_t* width, uint32_t* height) const = 0;
+  // Writes the next presented frame to path as a half-size PPM.
+  virtual void RequestScreenshot(const std::string& path) = 0;
 };
 
 }  // namespace repiggle2::native
