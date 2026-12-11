@@ -247,7 +247,8 @@ class VulkanRenderer final : public Renderer {
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkDescriptorPool decode_pool = VK_NULL_HANDLE;
     bool pending = false;          // submitted, fence not yet waited on
-    VkQueryPool timestamps = VK_NULL_HANDLE;  // [0] start, [1] end of the command buffer
+    VkQueryPool timestamps = VK_NULL_HANDLE;  // [0] start, then one per Mark()
+    std::vector<uint8_t> marks;                // category of each interval
     std::vector<Range> staging;    // ring memory its commands read
     std::vector<Range> vertices;
   };
@@ -266,6 +267,12 @@ class VulkanRenderer final : public Renderer {
   uint64_t stat_passes_ = 0, stat_draws_ = 0, stat_submits_ = 0, stat_waits_ = 0;
   double stat_wait_ms_ = 0.0;
   double stat_gpu_ms_ = 0.0;      // GPU time of our command buffers (timestamps)
+  // GPU time split by what ended each interval (see Mark).
+  enum MarkCat : uint8_t { kMarkMainPass, kMarkOtherPass, kMarkResolve, kMarkUpload,
+                           kMarkPresent, kMarkTail, kMarkCats };
+  static constexpr uint32_t kMaxMarks = 48;
+  double stat_cat_ms_[kMarkCats] = {};
+  void Mark(MarkCat cat);
   uint64_t stat_gpu_samples_ = 0;
   double stat_upload_ms_ = 0.0;   // CPU time in texture uploads
   uint64_t stat_uploads_ = 0, stat_upload_bytes_ = 0;
@@ -613,7 +620,7 @@ bool VulkanRenderer::CreateFrameResources() {
   dpi.pPoolSizes = &ps;
   VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-  qci.queryCount = 2;
+  qci.queryCount = kMaxMarks + 1;
   for (Slot& sl : slots_) {
     if (timestamp_period_ns_ > 0.0f &&
         vkCreateQueryPool(device_, &qci, nullptr, &sl.timestamps) != VK_SUCCESS) {
@@ -828,8 +835,9 @@ void VulkanRenderer::BeginCmd() {
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd_, &bi);
   if (VkQueryPool q = slots_[cur_].timestamps) {
-    vkCmdResetQueryPool(cmd_, q, 0, 2);
+    vkCmdResetQueryPool(cmd_, q, 0, kMaxMarks + 1);
     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, 0);
+    slots_[cur_].marks.clear();
   }
   cmd_open_ = true;
 }
@@ -851,9 +859,7 @@ void VulkanRenderer::Submit(bool dump) {
       Transition(*front, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
   }
-  if (VkQueryPool q = slots_[cur_].timestamps) {
-    vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, 1);
-  }
+  Mark(kMarkTail);
   vkEndCommandBuffer(cmd_);
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
@@ -899,6 +905,18 @@ void VulkanRenderer::UseSlot(int i) {
   decode_pool_ = slots_[i].decode_pool;
 }
 
+// Ends a timed interval: the GPU time since the previous mark is counted
+// under cat. Only outside rendering passes.
+void VulkanRenderer::Mark(MarkCat cat) {
+  Slot& sl = slots_[cur_];
+  // The last query is kept for the tail mark at the submit.
+  if (!sl.timestamps || !cmd_open_) return;
+  if (sl.marks.size() >= (cat == kMarkTail ? kMaxMarks : kMaxMarks - 1)) return;
+  sl.marks.push_back(cat);
+  vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.timestamps,
+                      uint32_t(sl.marks.size()));
+}
+
 void VulkanRenderer::WaitSlot(int i) {
   Slot& sl = slots_[i];
   if (!sl.pending) return;
@@ -907,12 +925,16 @@ void VulkanRenderer::WaitSlot(int i) {
   stat_wait_ms_ +=
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   ++stat_waits_;
-  if (sl.timestamps) {
-    uint64_t ts[2] = {};
-    if (vkGetQueryPoolResults(device_, sl.timestamps, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
-                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-      const uint64_t ticks = (ts[1] - ts[0]) & timestamp_mask_;
-      stat_gpu_ms_ += double(ticks) * timestamp_period_ns_ * 1e-6;
+  if (sl.timestamps && !sl.marks.empty()) {
+    const uint32_t n = uint32_t(sl.marks.size()) + 1;
+    uint64_t ts[kMaxMarks + 1] = {};
+    if (vkGetQueryPoolResults(device_, sl.timestamps, 0, n, sizeof(uint64_t) * n, ts,
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+      const double to_ms = timestamp_period_ns_ * 1e-6;
+      stat_gpu_ms_ += double((ts[n - 1] - ts[0]) & timestamp_mask_) * to_ms;
+      for (uint32_t i = 1; i < n; ++i) {
+        stat_cat_ms_[sl.marks[i - 1]] += double((ts[i] - ts[i - 1]) & timestamp_mask_) * to_ms;
+      }
       ++stat_gpu_samples_;
     }
   }
@@ -1015,6 +1037,7 @@ void VulkanRenderer::EndRendering() {
   if (!rendering_) return;
   cmd_end_rendering_(cmd_);
   rendering_ = false;
+  Mark(rt_ && rt_->width == 1280 && rt_->height == 720 ? kMarkMainPass : kMarkOtherPass);
 }
 
 bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align) {
@@ -1246,7 +1269,11 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     }
   }
   BeginCmd();
-  if (gpu) return RecordGpuDecode(t, e.image, off, bytes);
+  if (gpu) {
+    const bool ok = RecordGpuDecode(t, e.image, off, bytes);
+    Mark(kMarkUpload);
+    return ok;
+  }
   Transition(e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   VkBufferImageCopy r{};
   r.bufferOffset = off;
@@ -1255,6 +1282,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   vkCmdCopyBufferToImage(cmd_, staging_.buffer, e.image.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
   Transition(e.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  Mark(kMarkUpload);
   return true;
 }
 
@@ -1548,6 +1576,7 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
   vkCmdCopyImage(cmd_, rt_->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
   Transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  Mark(kMarkResolve);
   if (is_frame) front_address_ = dest_address;
 }
 
@@ -1657,6 +1686,7 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
   vkCmdDraw(cmd_, 3, 1, 0, 0);
   cmd_end_rendering_(cmd_);
   Transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  Mark(kMarkPresent);
 }
 
 void VulkanRenderer::EndFrame(const PresentTarget* target) {
@@ -1690,6 +1720,14 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
         stat_gpu_samples_ ? stat_gpu_ms_ / double(stat_gpu_samples_) * (stat_submits_ / n) : 0.0,
         stat_wait_ms_ / n, stat_uploads_ / n, stat_upload_bytes_ / n / 1024.0,
         stat_upload_ms_ / n);
+    if (stat_gpu_samples_) {
+      Log("  GPU per frame: main-target passes %.2f, other passes %.2f, resolves %.2f, "
+          "uploads %.2f, present %.2f, rest %.2f ms",
+          stat_cat_ms_[kMarkMainPass] / n, stat_cat_ms_[kMarkOtherPass] / n,
+          stat_cat_ms_[kMarkResolve] / n, stat_cat_ms_[kMarkUpload] / n,
+          stat_cat_ms_[kMarkPresent] / n, stat_cat_ms_[kMarkTail] / n);
+    }
+    for (double& v : stat_cat_ms_) v = 0.0;
     stat_draws_ = stat_passes_ = stat_submits_ = stat_waits_ = 0;
     stat_gpu_samples_ = stat_uploads_ = stat_upload_bytes_ = 0;
     stat_wait_ms_ = stat_gpu_ms_ = stat_upload_ms_ = 0.0;
