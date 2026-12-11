@@ -6703,6 +6703,16 @@ extern "C" REX_FUNC(sub_8260D410) {
         existing_rx = static_cast<int16_t>(REX_LOAD_U16(state_ptr + 12));
         existing_ry = static_cast<int16_t>(REX_LOAD_U16(state_ptr + 14));
       }
+      if (InputTrace()) {
+        // What the SDK delivered for pad 0 (buttons, left stick sign) and the
+        // window focus as this hook sees it.
+        const int lx_sign = existing_lx > 8000 ? 1 : (existing_lx < -8000 ? 2 : 0);
+        InputTraceChange("SDK pad0 result|buttons|lx", 0,
+                         (uint64_t(ctx.r3.u32) << 32) | (uint64_t(existing_buttons) << 8) |
+                             uint64_t(lx_sign),
+                         uint32_t(ctx.lr));
+        InputTraceChange("host focus", 0, is_game_active ? 1 : 0, uint32_t(ctx.lr));
+      }
 
       static bool s_controller_active = false;
       static bool s_manual_aim_override = false;
