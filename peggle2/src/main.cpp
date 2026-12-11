@@ -6441,6 +6441,15 @@ extern "C" REX_FUNC(sub_82317EC0) {
     return;
   }
   __imp__sub_82317EC0(ctx, base);
+  // Only user 0 has a signed-in profile, so a real second (third, fourth)
+  // controller gets no name and Duel ignores it. Name it "Player N".
+  if (ctx.r3.u32 != 0 && user >= 1 && user <= 3 && buf && size >= 9) {
+    const char name[] = {'P', 'l', 'a', 'y', 'e', 'r', ' ', char('1' + user), '\0'};
+    for (uint32_t i = 0; i < sizeof(name); ++i) REX_STORE_U8(buf + i, uint8_t(name[i]));
+    if (InputTrace()) InputTraceChange("GetUserName(guest)", user, ctx.r3.u32, lr);
+    ctx.r3.u64 = 0;
+    return;
+  }
   if (InputTrace()) InputTraceChange("GetUserName", user, ctx.r3.u32, lr);
 }
 
@@ -6581,6 +6590,10 @@ extern "C" REX_FUNC(sub_8260D410) {
   }
 #endif
   if (InputTrace()) InputTraceChange("GetState", user_index, ctx.r3.u32, uint32_t(ctx.lr));
+  if (InputTrace() && state_ptr && user_index >= 1 && user_index <= 3 && ctx.r3.u32 == 0) {
+    InputTraceChange("SDK pad buttons", user_index, REX_LOAD_U16(state_ptr + 4),
+                     uint32_t(ctx.lr));
+  }
 
   if (state_ptr && user_index == 0) {
     static uint32_t s_virtual_packet = 1000;
