@@ -21,6 +21,8 @@ Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.
 
 ETC2 textures in present mode need one line in the SDK, so that its Vulkan device enables the feature: in `src/ui/vulkan/vulkan_device.cpp`, after `XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)`, add `enabled_features.textureCompressionETC2 = supported_features.textureCompressionETC2;`. Without it the renderer would use ETC2 on a device that hasn't enabled it.
 
+Games packaged as an STFS/SVOD container (`LIVE`/`CON`, e.g. Games on Demand) also need a fix in the SDK's `src/filesystem/devices/stfs_container_file.cpp`: `StfsContainerFile::ReadSync` seeks the container's shared `FILE*` and then calls `fread`, so two guest threads reading at once (the resource loader and an audio stream, say) can each read from the other's position and get another file's bytes with a success status. On the Pi's SD card this happens often enough to corrupt loads: the level-load hangs and the random SIGSEGV/SIGBUS crashes. RePiGgle2's builds read with `pread()` at the record's offset instead (a mutex around seek + read on other systems).
+
 ## Save data
 
 RePiGgle2 keeps its saves, achievements and shader cache in `~/.local/share/repiggle2` (or `$XDG_DATA_HOME/repiggle2`), separate from the main recomp's `peggle2` folder, so the two don't overwrite each other's progress. To carry progress over, copy the contents of `~/.local/share/peggle2` into `~/.local/share/repiggle2` while neither game is running. `--user_data_root=<path>` points it somewhere else, which is handy for input-replay tests that need a fixed starting save.

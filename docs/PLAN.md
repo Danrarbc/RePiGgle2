@@ -94,3 +94,16 @@ First Pi 4 (2 GB) results, Batocera 44, same input replay as on x86 (156 s):
 - Commits that touch shared code should be easy to send upstream.
 - Don't copy code from GPL projects (Unleashed Recompiled is GPL-3.0). XenosRecomp is MIT but isn't expected to be needed.
 - Nothing is submitted to rexglue-sdk from here.
+
+### Level-load hangs and random crashes on the Pi: STFS read race (found)
+
+Hang dumps (thread stacks, loader state, timed snapshots, file-call trace)
+showed the resource loader livelocked with an item stuck at "loading", and
+crash reports showed freed request objects and garbage pointers near the
+loader: memory corruption, Pi only, during loads. Cause: the SDK's
+`StfsContainerFile::ReadSync` seeks the container's shared `FILE*` and then
+`fread`s, so concurrent guest readers (the loader and an audio stream) can
+read at each other's position and get the wrong file's bytes with a success
+status. A test with two threads on one `FILE*` got the other region's bytes
+in 2.5% of reads on x86; `pread` got none. The SDK build now reads with
+`pread()` (README has the change). The slow SD card only widens the window.
