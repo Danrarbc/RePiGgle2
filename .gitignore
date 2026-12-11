@@ -44,3 +44,4 @@ logs/
 !docs/icon_512.png
 /*.py
 input.txt
+/build-pi4/
