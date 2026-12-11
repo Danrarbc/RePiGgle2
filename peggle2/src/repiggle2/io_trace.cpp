@@ -14,7 +14,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
+#include <random>
+#include <thread>
 
 #include "generated/default/peggle2_init.h"
 
@@ -82,6 +85,23 @@ void Record(const char* op, const PPCContext& before, uint32_t result, uint32_t 
 
 using ImportFn = void (*)(PPCContext&, uint8_t*);
 
+// REPIGGLE2_IO_DELAY_MS=N: sleep a random 0..N ms before each read, to make
+// a fast disk behave like the Pi's SD card (testing only).
+void MaybeDelayRead() {
+  static const int max_ms = [] {
+    const char* v = std::getenv("REPIGGLE2_IO_DELAY_MS");
+    int n = v ? std::atoi(v) : 0;
+    if (n > 0) {
+      std::printf("[RP2-IO] adding a random 0..%d ms delay to every file read\n", n);
+      std::fflush(stdout);
+    }
+    return n > 0 ? n : 0;
+  }();
+  if (max_ms <= 0) return;
+  thread_local std::minstd_rand rng(std::random_device{}());
+  std::this_thread::sleep_for(std::chrono::milliseconds(rng() % (max_ms + 1)));
+}
+
 ImportFn Next(const char* symbol) {
   return reinterpret_cast<ImportFn>(dlsym(RTLD_NEXT, symbol));
 }
@@ -119,6 +139,7 @@ void WriteIoTrace(FILE* f) {
 using repiggle2::Next;
 using repiggle2::Record;
 using repiggle2::ReadAnsiName;
+using repiggle2::MaybeDelayRead;
 
 // NtCreateFile(handle_out, access, object_attributes, iosb, alloc, attrs,
 //              share, disposition, options)
@@ -148,6 +169,7 @@ extern "C" void __imp__NtReadFile(PPCContext& __restrict ctx, uint8_t* base) {
   static const auto original = Next("__imp__NtReadFile");
   const PPCContext before = ctx;
   const uint64_t offset = before.r10.u32 ? REX_LOAD_U64(before.r10.u32) : ~0ull;
+  MaybeDelayRead();
   original(ctx, base);
   const uint32_t bytes = before.r7.u32 ? REX_LOAD_U32(before.r7.u32 + 4) : 0;
   char len[24];
@@ -159,6 +181,7 @@ extern "C" void __imp__NtReadFileScatter(PPCContext& __restrict ctx, uint8_t* ba
   static const auto original = Next("__imp__NtReadFileScatter");
   const PPCContext before = ctx;
   const uint64_t offset = before.r10.u32 ? REX_LOAD_U64(before.r10.u32) : ~0ull;
+  MaybeDelayRead();
   original(ctx, base);
   const uint32_t bytes = before.r7.u32 ? REX_LOAD_U32(before.r7.u32 + 4) : 0;
   char len[24];
