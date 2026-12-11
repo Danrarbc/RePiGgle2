@@ -128,6 +128,59 @@ void TranscodeDxt5ToEtc2(const uint8_t* src, uint32_t src_row_bytes, uint32_t bw
   for (auto& t : pool) t.join();
 }
 
+void TranscodeDxt5ToEtc2Half(const uint8_t* src, uint32_t src_row_bytes, uint32_t bw,
+                             uint32_t bh, uint8_t* dst, unsigned threads) {
+  const uint32_t obw = bw / 2, obh = bh / 2;  // output blocks
+  if (!obw || !obh) return;
+  const uint32_t strips = (obh + kStripBlockRows - 1) / kStripBlockRows;
+  if (threads < 1) threads = 1;
+  if (threads > strips) threads = strips;
+  std::atomic<uint32_t> next{0};
+  auto worker = [&] {
+    // Full-size BGRA rows for one strip (twice the output strip's rows), then
+    // the half-size rows etcpak compresses.
+    std::vector<uint8_t> full(size_t(bw) * 4 * 4 * kStripBlockRows * 2 * 4);
+    std::vector<uint32_t> half(size_t(obw) * 4 * kStripBlockRows * 4);
+    const size_t full_row = size_t(bw) * 4 * 4;  // bytes
+    for (uint32_t s; (s = next.fetch_add(1)) < strips;) {
+      const uint32_t oby0 = s * kStripBlockRows;
+      const uint32_t orows = std::min(kStripBlockRows, obh - oby0);  // output block rows
+      DecodeDxt5(src + size_t(oby0) * 2 * src_row_bytes, src_row_bytes, bw * 4, orows * 8,
+                 full.data(), uint32_t(full_row), /*bgra=*/true);
+      const uint32_t ow = obw * 4;
+      for (uint32_t y = 0; y < orows * 4; ++y) {
+        const uint8_t* r0 = full.data() + size_t(2 * y) * full_row;
+        const uint8_t* r1 = r0 + full_row;
+        uint32_t* out = half.data() + size_t(y) * ow;
+        for (uint32_t x = 0; x < ow; ++x) {
+          const uint8_t* p[4] = {r0 + 8 * x, r0 + 8 * x + 4, r1 + 8 * x, r1 + 8 * x + 4};
+          // Alpha-weighted colour, so transparent texels' colour doesn't bleed
+          // into the edges of blended sprites.
+          const uint32_t sa = p[0][3] + p[1][3] + p[2][3] + p[3][3];
+          uint8_t o[4];
+          for (int k = 0; k < 3; ++k) {
+            if (sa) {
+              const uint32_t sum = p[0][k] * p[0][3] + p[1][k] * p[1][3] + p[2][k] * p[2][3] +
+                                   p[3][k] * p[3][3];
+              o[k] = uint8_t((sum + sa / 2) / sa);
+            } else {
+              o[k] = uint8_t((p[0][k] + p[1][k] + p[2][k] + p[3][k] + 2) / 4);
+            }
+          }
+          o[3] = uint8_t((sa + 2) / 4);
+          std::memcpy(&out[x], o, 4);
+        }
+      }
+      CompressEtc2Rgba(half.data(), reinterpret_cast<uint64_t*>(dst + size_t(oby0) * obw * 16),
+                       obw * orows, obw * 4, /*useHeuristics=*/true);
+    }
+  };
+  std::vector<std::thread> pool;
+  for (unsigned i = 1; i < threads; ++i) pool.emplace_back(worker);
+  worker();
+  for (auto& t : pool) t.join();
+}
+
 uint64_t HashTextureData(const uint8_t* p, size_t n) {
   // Four independent 64-bit lanes (multiply-xorshift), then folded: fast on
   // the Pi, and a key collision only costs a wrong-looking texture.

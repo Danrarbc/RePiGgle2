@@ -26,6 +26,11 @@ void DecodeDxt5(const uint8_t* src, uint32_t src_row_bytes, uint32_t width, uint
 void TranscodeDxt5ToEtc2(const uint8_t* src, uint32_t src_row_bytes, uint32_t bw, uint32_t bh,
                          uint8_t* dst, unsigned threads);
 
+// The same at half size: bw x bh DXT5 blocks (both even) become bw/2 x bh/2
+// ETC2 blocks, each output texel the alpha-weighted average of 2x2 texels.
+void TranscodeDxt5ToEtc2Half(const uint8_t* src, uint32_t src_row_bytes, uint32_t bw,
+                             uint32_t bh, uint8_t* dst, unsigned threads);
+
 // 64-bit hash of a whole texture, for the disk cache key.
 uint64_t HashTextureData(const uint8_t* p, size_t n);
 

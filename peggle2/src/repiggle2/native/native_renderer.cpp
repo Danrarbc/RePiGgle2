@@ -127,6 +127,11 @@ struct Image {
   VkFormat format = VK_FORMAT_UNDEFINED;
   uint32_t width = 0, height = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  // Render targets: the size the game asked for, and the downscale shift
+  // (1: drawn at half width and height, see REPIGGLE2_NATIVE_HALF_BG).
+  uint32_t guest_w = 0, guest_h = 0;
+  uint32_t shift = 0;
+  uint32_t surface = 0;
 };
 
 struct TextureEntry {
@@ -240,8 +245,11 @@ class VulkanRenderer final : public Renderer {
   void Transition(Image& im, VkImageLayout layout);
 
   // Resources.
-  Image* GetTexture(const TextureDesc& t);
-  bool UploadTexture(const TextureDesc& t, TextureEntry& e);
+  // half: a half-size copy, for drawing into a half-resolution target.
+  Image* GetTexture(const TextureDesc& t, bool half = false);
+  bool UploadTexture(const TextureDesc& t, TextureEntry& e, bool half);
+  // Guest pixels -> the current target's pixels.
+  uint32_t Px(uint32_t v) const { return rt_ ? v >> rt_->shift : v; }
   bool Etc2Supported();
   bool StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align = 16);
   bool CreateDecodeObjects();
@@ -323,6 +331,12 @@ class VulkanRenderer final : public Renderer {
   VkRect2D pass_area_{};
   bool clear_load_ = true;
   bool direct_present_ = true;
+  // Render-to-texture targets at least this wide are drawn at half
+  // resolution (0: off). Their large DXT textures are sampled at half size.
+  uint32_t half_bg_min_width_ = 640;
+  std::unordered_set<uint32_t> half_surfaces_;
+  bool half_textures_ = true;
+  int present_filter_ = 1;  // 0 bilinear, 1 Catmull-Rom
   // Frame presented straight from a render target (direct present), else null.
   Image* front_rt_ = nullptr;
   uint32_t front_w_ = 0, front_h_ = 0;
@@ -447,6 +461,9 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   skip_unchanged_ = EnvInt("REPIGGLE2_NATIVE_SKIP_UNCHANGED", 1) != 0;
   clear_load_ = EnvInt("REPIGGLE2_NATIVE_CLEAR_LOAD", 1) != 0;
   direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
+  if (EnvInt("REPIGGLE2_NATIVE_HALF_BG", 1) == 0) half_bg_min_width_ = 0;
+  half_textures_ = EnvInt("REPIGGLE2_NATIVE_HALF_BG_TEXTURES", 1) != 0;
+  present_filter_ = EnvInt("REPIGGLE2_NATIVE_PRESENT_FILTER", 1);
   {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys_, &props);
@@ -482,11 +499,14 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
                                   (etc2_cache_->enabled() ? etc2_cache_->dir() : std::string("off"))
                     : gpu_dxt_ ? "decoded to RGBA8 on the GPU"
                                : "decoded to RGBA8 on the CPU";
-  Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d texture_budget=%llu MB)",
+  Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d texture_budget=%llu MB; "
+      "half-resolution backgrounds %s%s, output filter %s)",
       external_ ? "present mode: native frames go to the window"
                 : "mirror mode: the SDK still renders the game",
       dump_every_, half_pixel_ ? 1 : 0, dxt.c_str(), dxt_swap_,
-      static_cast<unsigned long long>(texture_budget_ >> 20));
+      static_cast<unsigned long long>(texture_budget_ >> 20), half_bg_min_width_ ? "on" : "off",
+      half_bg_min_width_ && half_textures_ && etc2_ ? " with half-size textures" : "",
+      present_filter_ == 1 ? "Catmull-Rom" : "bilinear");
   return true;
 }
 
@@ -1161,6 +1181,7 @@ void VulkanRenderer::Transition(Image& im, VkImageLayout layout) {
 }
 
 VkRect2D VulkanRenderer::TargetRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
+  x = Px(x), y = Px(y), w = Px(w), h = Px(h);
   const uint32_t cx = std::min(x, rt_->width), cy = std::min(y, rt_->height);
   return {{int32_t(cx), int32_t(cy)}, {std::min(w, rt_->width - cx), std::min(h, rt_->height - cy)}};
 }
@@ -1200,7 +1221,7 @@ void VulkanRenderer::EndRendering() {
   if (!rendering_) return;
   cmd_end_rendering_(cmd_);
   rendering_ = false;
-  Mark(rt_ && rt_->width >= 1280 ? kMarkMainPass : kMarkOtherPass);
+  Mark(rt_ && rt_->guest_w >= 1280 ? kMarkMainPass : kMarkOtherPass);
 }
 
 bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align) {
@@ -1315,13 +1336,17 @@ bool VulkanRenderer::Etc2Supported() {
   return f.textureCompressionETC2 && (fp.optimalTilingFeatures & need) == need;
 }
 
-bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
+bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e, bool half) {
   if (!t.host || !t.width || !t.height) return false;
   VkFormat fmt;
   uint32_t dst_row, rows, src_row;
   const bool etc2 = t.format == kFmtDxt45 && !bc_ && etc2_;
   const bool decode = t.format == kFmtDxt45 && !bc_ && !etc2;
-  last_upload_path_ = etc2 ? "ETC2" : decode ? (gpu_dxt_ ? "GPU decode" : "CPU decode") : "raw";
+  if (half && !etc2) return false;  // GetTexture only asks for half-size ETC2
+  // The image's size (half: the texture at half width and height).
+  const uint32_t tw = half ? t.width / 2 : t.width, th = half ? t.height / 2 : t.height;
+  last_upload_path_ = etc2 ? (half ? "ETC2 at half size" : "ETC2")
+                      : decode ? (gpu_dxt_ ? "GPU decode" : "CPU decode") : "raw";
   if (t.format == kFmtDxt45) {
     fmt = etc2 ? VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
                : decode ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC3_UNORM_BLOCK;
@@ -1351,7 +1376,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
             t.width, t.height);
     gpu = false;
   }
-  if (e.image.image && (e.image.width != t.width || e.image.height != t.height ||
+  if (e.image.image && (e.image.width != tw || e.image.height != th ||
                         e.image.format != fmt)) {
     EndRendering();
     SubmitAndWaitIdle();  // the old image may still be referenced by recorded draws
@@ -1362,12 +1387,12 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (decode && gpu_dxt_) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   if (!e.image.image) {
-    bool created = CreateImage(t.width, t.height, fmt, usage, &e.image);
+    bool created = CreateImage(tw, th, fmt, usage, &e.image);
     // Out of memory: free what wasn't drawn this frame and try again.
     while (!created) {
       DestroyImage(&e.image);  // whatever part was created
       if (!EvictLeastRecent(e_key_)) break;
-      created = CreateImage(t.width, t.height, fmt, usage, &e.image);
+      created = CreateImage(tw, th, fmt, usage, &e.image);
     }
     if (!created) {
       DestroyImage(&e.image);
@@ -1378,7 +1403,8 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     texture_bytes_ += ImageBytes(e.image);
   }
   const VkDeviceSize bytes = (decode && !gpu) ? VkDeviceSize(t.width) * t.height * 4
-                                              : VkDeviceSize(dst_row) * rows;
+                            : half ? VkDeviceSize(dst_row / 2) * (rows / 2)
+                                   : VkDeviceSize(dst_row) * rows;
   EndRendering();
   if (gpu && decodes_this_submit_ >= kMaxDecodesPerFrame) Flush();
   VkDeviceSize off;
@@ -1405,16 +1431,21 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     for (uint32_t y = 0; y < rows; ++y) {
       hash = (hash * 0x100000001B3ull) ^ HashTextureData(src + size_t(y) * src_row, dst_row);
     }
-    if (etc2_cache_->Load(hash, t.width, t.height, dst, bytes)) {
-      last_upload_path_ = "ETC2 from the disk cache";
+    if (half) hash = ~hash;  // a different file from the full-size one
+    if (etc2_cache_->Load(hash, tw, th, dst, bytes)) {
+      last_upload_path_ = half ? "ETC2 at half size from the disk cache" : "ETC2 from the disk cache";
     } else {
       // Transcode into ordinary memory (staging may be write-combined, slow
       // to read back for the cache file), then copy.
       std::vector<uint8_t> blocks(bytes);
-      TranscodeDxt5ToEtc2(src, src_row, dst_row / 16, rows, blocks.data(), etc2_threads_);
+      if (half) {
+        TranscodeDxt5ToEtc2Half(src, src_row, dst_row / 16, rows, blocks.data(), etc2_threads_);
+      } else {
+        TranscodeDxt5ToEtc2(src, src_row, dst_row / 16, rows, blocks.data(), etc2_threads_);
+      }
       std::memcpy(dst, blocks.data(), bytes);
-      etc2_cache_->Store(hash, t.width, t.height, std::move(blocks));
-      last_upload_path_ = "ETC2 transcoded";
+      etc2_cache_->Store(hash, tw, th, std::move(blocks));
+      last_upload_path_ = half ? "ETC2 transcoded at half size" : "ETC2 transcoded";
     }
   } else if (decode && !gpu) {
     DecodeDxt5(src, src_row, t.width, t.height, dst, t.width * 4);
@@ -1441,7 +1472,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   VkBufferImageCopy r{};
   r.bufferOffset = off;
   r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  r.imageExtent = {t.width, t.height, 1};
+  r.imageExtent = {tw, th, 1};
   vkCmdCopyBufferToImage(cmd_, staging_.buffer, e.image.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
   Transition(e.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1487,6 +1518,8 @@ void VulkanRenderer::EvictTextures(uint64_t keep_key, uint32_t address, uint32_t
     if (cur->first == keep_key || !v.image.image || v.used_frame >= frame_ || !v.data_bytes) {
       continue;
     }
+    // The same texture's full- or half-size copy holds the same data.
+    if ((cur->first ^ keep_key) == (1ull << 31)) continue;
     if (v.address < hi && lo < uint64_t(v.address) + v.data_bytes) {
       EvictTexture(cur, "its memory now holds another texture");
     }
@@ -1495,7 +1528,7 @@ void VulkanRenderer::EvictTextures(uint64_t keep_key, uint32_t address, uint32_t
   }
 }
 
-Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
+Image* VulkanRenderer::GetTexture(const TextureDesc& t, bool half) {
   if (t.format == kFmt8888) {
     // A render-to-texture result: whatever was last resolved to that address.
     if (sampled_resolves_.insert(t.address).second && t.address == front_address_ && front_rt_) {
@@ -1516,8 +1549,14 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
     return &white_;
   }
   if (!t.host) return &white_;
-  const uint64_t key = (uint64_t(t.address) << 32) ^ (uint64_t(t.format) << 26) ^
-                       (uint64_t(t.width) << 13) ^ t.height;
+  // Half size only where it pays: large ETC2 atlases whose halves are still
+  // whole blocks.
+  half = half && t.format == kFmtDxt45 && etc2_ && !bc_ && !t.volatile_data &&
+         t.width >= 256 && t.height >= 256 && t.width % 8 == 0 && t.height % 8 == 0 &&
+         (!t.pitch_texels || t.pitch_texels >= t.width);
+  uint64_t key = (uint64_t(t.address) << 32) ^ (uint64_t(t.format) << 26) ^
+                 (uint64_t(t.width) << 13) ^ t.height;
+  if (half) key ^= 1ull << 31;  // formats are below 32: bit 31 is free
   TextureEntry& e = textures_[key];
   e.used_frame = frame_;
   // A sample of the data (start and middle) to notice a different texture
@@ -1540,12 +1579,13 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!e.image.image) {
       const uint32_t bpt = t.format == kFmtDxt45 && !bc_ && !etc2_ ? 4 : 1;
-      EvictTextures(key, t.address, uint32_t(data_bytes), uint64_t(t.width) * t.height * bpt);
+      EvictTextures(key, t.address, uint32_t(data_bytes),
+                    uint64_t(t.width) * t.height * bpt / (half ? 4 : 1));
     }
     e.address = t.address;
     e.data_bytes = uint32_t(data_bytes);
     e_key_ = key;
-    const bool uploaded = UploadTexture(t, e);
+    const bool uploaded = UploadTexture(t, e, half);
     stat_upload_ms_ +=
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++stat_uploads_;
@@ -1573,8 +1613,8 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
 void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t height) {
   if (capturing_) {
     auto it = surface ? targets_.find(surface) : targets_.end();
-    if (it == targets_.end() || &it->second != capture_rt_ || it->second.width != width ||
-        it->second.height != height) {
+    if (it == targets_.end() || &it->second != capture_rt_ || it->second.guest_w != width ||
+        it->second.guest_h != height) {
       FlushCapture();
     }
   }
@@ -1584,15 +1624,17 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
     return;
   }
   Image& im = targets_[surface];
-  if (rt_ == &im && im.width == width && im.height == height) return;
+  const uint32_t shift = half_surfaces_.count(surface) ? 1 : 0;
+  if (rt_ == &im && im.guest_w == width && im.guest_h == height && im.shift == shift) return;
   EndRendering();
-  if (im.image && (im.width != width || im.height != height)) {
+  if (im.image && (im.guest_w != width || im.guest_h != height || im.shift != shift)) {
     SubmitAndWaitIdle();
     rt_content_hash_.erase(&im);
     DestroyImage(&im);
   }
   if (!im.image) {
-    if (!CreateImage(width, height, VK_FORMAT_R8G8B8A8_UNORM,
+    if (!CreateImage(std::max(width >> shift, 1u), std::max(height >> shift, 1u),
+                     VK_FORMAT_R8G8B8A8_UNORM,
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                      &im)) {
@@ -1600,7 +1642,13 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
       rt_ = nullptr;
       return;
     }
-    LogOnce("rt-" + std::to_string(surface), "render target %08X %ux%u", surface, width, height);
+    LogOnce("rt-" + std::to_string(surface) + "-" + std::to_string(shift),
+            "render target %08X %ux%u%s", surface, width, height,
+            shift ? ", drawn at half resolution" : "");
+    im.guest_w = width;
+    im.guest_h = height;
+    im.shift = shift;
+    im.surface = surface;
   }
   rt_ = &im;
   vp_x_ = vp_y_ = 0;
@@ -1615,6 +1663,7 @@ void VulkanRenderer::StartCapture() {
   capture_ops_.clear();
   capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->width), sizeof(uint32_t),
                       Fnv(reinterpret_cast<const uint8_t*>(&rt_->height), sizeof(uint32_t)));
+  capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->shift), sizeof(uint32_t), capture_hash_);
 }
 
 void VulkanRenderer::FlushCapture() {
@@ -1788,10 +1837,8 @@ void VulkanRenderer::ClearNow(uint32_t flags, uint32_t argb) {
   ca.clearValue.color.float32[1] = float((argb >> 8) & 255) / 255.0f;
   ca.clearValue.color.float32[2] = float(argb & 255) / 255.0f;
   ca.clearValue.color.float32[3] = float(argb >> 24) / 255.0f;
-  const uint32_t x = std::min(vp_x_, rt_->width), y = std::min(vp_y_, rt_->height);
   VkClearRect r{};
-  r.rect = {{int32_t(x), int32_t(y)},
-            {std::min(vp_w_, rt_->width - x), std::min(vp_h_, rt_->height - y)}};
+  r.rect = area;
   r.layerCount = 1;
   if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(cmd_, 1, &ca, 1, &r);
 }
@@ -1844,7 +1891,7 @@ void VulkanRenderer::DrawNow(const DrawDesc& d) {
   Image* tex[3] = {&white_, &white_, &white_};
   const int ntex = d.ps == PixelShader::kVideo ? 3 : 1;
   for (int i = 0; i < ntex && i < d.tex_count; ++i) {
-    tex[i] = GetTexture(d.tex[i]);
+    tex[i] = GetTexture(d.tex[i], rt_->shift != 0 && half_textures_);
   }
 
   // Make room in this frame's vertex ring. A flush resets the ring and the
@@ -1919,16 +1966,18 @@ void VulkanRenderer::DrawNow(const DrawDesc& d) {
 
   // D3D's y axis points up in NDC and Vulkan's down: flip with a negative
   // viewport height.
-  VkViewport vp{float(vp_x_), float(vp_y_ + vp_h_), float(vp_w_), -float(vp_h_), 0.0f, 1.0f};
+  const float sc_f = 1.0f / float(1u << rt_->shift);
+  VkViewport vp{float(vp_x_) * sc_f, float(vp_y_ + vp_h_) * sc_f, float(vp_w_) * sc_f,
+                -float(vp_h_) * sc_f, 0.0f, 1.0f};
   vkCmdSetViewport(cmd_, 0, 1, &vp);
   vkCmdSetScissor(cmd_, 0, 1, &sc);
 
   PushBlock pb{};
   std::memcpy(pb.vs_c, d.vs_c, sizeof(pb.vs_c));
   std::memcpy(pb.ps_c, d.ps_c, sizeof(pb.ps_c));
-  if (half_pixel_ && vp_w_ && vp_h_) {
-    pb.misc[0] = 1.0f / float(vp_w_);
-    pb.misc[1] = -1.0f / float(vp_h_);
+  if (half_pixel_ && Px(vp_w_) && Px(vp_h_)) {
+    pb.misc[0] = 1.0f / float(Px(vp_w_));  // half a target pixel
+    pb.misc[1] = -1.0f / float(Px(vp_h_));
   }
   pb.misc[2] = float(std::max(vp_w_, 1u));  // video: pixels -> clip space
   pb.misc[3] = float(std::max(vp_h_, 1u));
@@ -1943,17 +1992,26 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
                              bool is_frame) {
   if (!rt_ || !dest_address || !dest_w || !dest_h) return;
   if (!is_frame) deferrable_.insert(rt_);
+  if (!is_frame && half_bg_min_width_ && rt_->guest_w >= half_bg_min_width_ && !rt_->shift &&
+      half_surfaces_.insert(rt_->surface).second) {
+    // Drawn at half resolution from the next time the game selects it.
+    Log("render target %08X %ux%u is resolved into a texture: drawing it at half resolution",
+        rt_->surface, rt_->guest_w, rt_->guest_h);
+  }
+  // The resolved image's size: in target pixels.
+  const uint32_t img_w = std::max(dest_w >> rt_->shift, 1u),
+                 img_h = std::max(dest_h >> rt_->shift, 1u);
   bool reproducible = false;  // the result depends only on what the hash covers
   if (capturing_) {
-    const uint32_t cw = std::min(dest_w, rt_->width), ch = std::min(dest_h, rt_->height);
+    const uint32_t cw = std::min(dest_w, rt_->guest_w), ch = std::min(dest_h, rt_->guest_h);
     reproducible = !is_frame && rt_ == capture_rt_ && CaptureCovers(cw, ch);
     auto hit = resolve_hash_.find(dest_address);
     auto img = resolved_.find(dest_address);
     auto held = rt_content_hash_.find(rt_);
     if (reproducible && hit != resolve_hash_.end() && hit->second == capture_hash_ &&
         held != rt_content_hash_.end() && held->second == capture_hash_ &&
-        img != resolved_.end() && img->second.image && img->second.width == dest_w &&
-        img->second.height == dest_h) {
+        img != resolved_.end() && img->second.image && img->second.width == img_w &&
+        img->second.height == img_h) {
       // Same pass as the one that made this image, and the target still
       // holds its result: nothing to do.
       ++stat_skipped_;
@@ -1963,28 +2021,6 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
     }
     ++stat_held_;
     if (stats_frames_ > 0 && !is_frame) {
-      static int held_logs = 0;
-      if (held_logs < 3 && frame_ > 2400) {
-        ++held_logs;
-        for (size_t i = 0; i < capture_ops_.size(); ++i) {
-          const CapturedOp& op = capture_ops_[i];
-          if (op.clear) {
-            Log("  op %zu: clear %08X", i, op.argb);
-          } else {
-            Log("  op %zu: blend %08X, %u verts, texture %08X %ux%u, ~%.2f Mpix", i, op.d.blend,
-                op.d.vertex_count, op.d.tex_count ? op.d.tex[0].address : 0u,
-                op.d.tex_count ? op.d.tex[0].width : 0u, op.d.tex_count ? op.d.tex[0].height : 0u,
-                op.pixels / 1e6);
-          }
-        }
-        auto pv = prev_ops_.find(dest_address);
-        Log("held pass frame %llu: rt %ux%u -> %08X %ux%u, %zu ops (previous for this address: "
-            "%zd), reproducible %d, first op %s",
-            static_cast<unsigned long long>(frame_), rt_->width, rt_->height, dest_address,
-            dest_w, dest_h, capture_ops_.size(),
-            pv == prev_ops_.end() ? ssize_t(-1) : ssize_t(pv->second.size()), int(reproducible),
-            capture_ops_.empty() ? "-" : capture_ops_.front().clear ? "clear" : "draw");
-      }
       CompareWithPrevious(dest_address);
     }
     const uint64_t pass_hash = capture_hash_;
@@ -2004,8 +2040,8 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
     // Nothing samples the frame: the present pass reads the target itself.
     front_address_ = dest_address;
     front_rt_ = rt_;
-    front_w_ = std::min(dest_w, rt_->width);
-    front_h_ = std::min(dest_h, rt_->height);
+    front_w_ = std::min(img_w, rt_->width);
+    front_h_ = std::min(img_h, rt_->height);
     ++stat_direct_;
     return;
   }
@@ -2013,13 +2049,13 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
   BeginCmd();
   EndRendering();
   Image& dst = resolved_[dest_address];
-  if (dst.image && (dst.width != dest_w || dst.height != dest_h)) {
+  if (dst.image && (dst.width != img_w || dst.height != img_h)) {
     SubmitAndWaitIdle();
     BeginCmd();
     DestroyImage(&dst);
   }
   if (!dst.image &&
-      !CreateImage(dest_w, dest_h, VK_FORMAT_R8G8B8A8_UNORM,
+      !CreateImage(img_w, img_h, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                    &dst)) {
@@ -2030,7 +2066,7 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
   Transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   VkImageCopy r{};
   r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-  r.extent = {std::min(dest_w, rt_->width), std::min(dest_h, rt_->height), 1};
+  r.extent = {std::min(img_w, rt_->width), std::min(img_h, rt_->height), 1};
   vkCmdCopyImage(cmd_, rt_->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
   Transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2098,11 +2134,12 @@ VkPipeline VulkanRenderer::GetPresentPipeline(VkFormat format) {
 
 void VulkanRenderer::RecordPresent(const PresentTarget& t) {
   Image* srcp = front_rt_;
-  float uv_scale[2] = {1.0f, 1.0f};
+  // uv scale (the frame's part of the source), filter (see present.frag).
+  float push[4] = {1.0f, 1.0f, float(present_filter_), 0.0f};
   if (srcp) {
     if (!srcp->image) return;
-    uv_scale[0] = float(front_w_) / float(srcp->width);
-    uv_scale[1] = float(front_h_) / float(srcp->height);
+    push[0] = float(front_w_) / float(srcp->width);
+    push[1] = float(front_h_) / float(srcp->height);
   } else {
     auto it = resolved_.find(front_address_);
     if (it == resolved_.end()) return;
@@ -2150,7 +2187,7 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_sprite_, 0, 1, &set, 0,
                           nullptr);
   vkCmdPushConstants(cmd_, layout_sprite_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                     0, sizeof(uv_scale), uv_scale);
+                     0, sizeof(push), push);
   VkViewport vp{0.0f, 0.0f, float(t.width), float(t.height), 0.0f, 1.0f};
   vkCmdSetViewport(cmd_, 0, 1, &vp);
   VkRect2D sc{{0, 0}, {t.width, t.height}};
