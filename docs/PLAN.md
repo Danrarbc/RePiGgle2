@@ -49,13 +49,18 @@ Code: `peggle2/src/repiggle2/native/`, built with `-DREPIGGLE2_NATIVE=ON`.
 
 **2a status: done.** On an RX 6600 XT (RADV), the dumped frames match the game for the intro videos, menus, world map, a full level with Extreme Fever, the victory screen and a cutscene. DXT5 atlases are right with no byteswap. Video quads arrive in screen-space pixels (-0.5 .. 1279.5).
 
-**2b, cut-over (current).** `REPIGGLE2_NATIVE_PRESENT=1`: the native renderer runs on the SDK's Vulkan device and draws each frame into the SDK presenter's guest output (`Presenter::RefreshGuestOutput`), so the SDK window, overlay and scaling options stay. Every VdSwap packet is marked "skip", the flag the SDK's adaptive frameskip already uses: the command processor keeps parsing the command stream (fences, interrupts and pacing unchanged) but skips draws, resolves and its own present. No fence faking needed.
+**2b, cut-over.** `REPIGGLE2_NATIVE_PRESENT=1`: the native renderer runs on the SDK's Vulkan device and draws each frame into the SDK presenter's guest output (`Presenter::RefreshGuestOutput`), so the SDK window, overlay and scaling options stay. Every VdSwap packet is marked "skip", the flag the SDK's adaptive frameskip already uses: the command processor keeps parsing the command stream (fences, interrupts and pacing unchanged) but skips draws, resolves and its own present. No fence faking needed.
 
 The SDK's device doesn't enable BC textures, so DXT5 atlases are decoded to RGBA8 on the CPU in this mode (pixel-identical to BC3 in the smoke test). On the Pi this is replaced by ETC2 in Phase 3, which needs the SDK device to enable `textureCompressionETC2`, a one-line change in RePiGgle2's own SDK copy.
 
-Still to do in 2b: measure frame time with the SDK's GPU work skipped; then decide whether the command processor's remaining parsing cost matters enough to replace it.
-
 Done when: menus, a level, Fever and a video look right and run at 60 on x86-64.
+
+**2b status: done.** On the RX 6600 XT: menus, a level, Extreme Fever and a character video look right with no flicker, at 60 fps (host frame time p50 16.6 ms). The SDK's counters read `GpuSwap=0 Draws=0 Res=0` for the whole run. Two fixes were needed along the way: the SDK UI library is built with `REX_HAS_FIDELITYFX_SDK=1`, which changes the presenter layout, so it must be defined before including those headers; and `VdSwap` calls `set_skip_gpu_draw(false)` every frame, which cleared the skip flag, so that vtable slot is redirected (`native_present.cpp`).
+
+Carried into Phase 3:
+- Hitches of 34 ms (up to ~130 ms guest time) when large DXT5 atlases (up to 4096x4096) first load: CPU decode plus a blocking upload. Decode off the frame, or upload without waiting.
+- The empty texture slot (format 0) seen once per run; it falls back to white.
+- The command processor still parses PM4; measure its cost on the Pi before deciding whether to replace it.
 
 ## Phase 3: textures and Pi packaging
 
