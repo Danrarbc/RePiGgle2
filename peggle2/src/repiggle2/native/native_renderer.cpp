@@ -23,6 +23,9 @@
 //                                quarter of the memory of RGBA8; 0 turns it off
 //   REPIGGLE2_NATIVE_TEXCACHE    folder for transcoded ETC2 textures, or "off"
 //                                (default: see DefaultEtc2CacheDir)
+//   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
+//                                RAM); textures not drawn recently are freed
+//                                past it, and any unused for 1800 frames
 
 #include "native_renderer.h"
 #include "texture_transcode.h"
@@ -37,6 +40,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#include <unistd.h>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -111,7 +116,15 @@ struct TextureEntry {
   uint32_t object = 0;
   uint64_t content_hash = 0;
   uint64_t uploaded_frame = ~0ull;
+  uint64_t used_frame = 0;   // last frame a draw sampled it
+  uint32_t address = 0;      // guest memory it was uploaded from
+  uint32_t data_bytes = 0;
 };
+
+// Texel memory of a texture image: RGBA8 4 bytes per texel; BC3, ETC2, R8 1.
+uint64_t ImageBytes(const Image& im) {
+  return uint64_t(im.width) * im.height * (im.format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
+}
 
 struct PushBlock {
   float vs_c[16];
@@ -237,6 +250,7 @@ class VulkanRenderer final : public Renderer {
 
   Image white_, black_;
   std::unordered_map<uint64_t, TextureEntry> textures_;  // key: address, format, size
+  uint64_t e_key_ = 0;  // key of the texture being uploaded (never evicted for itself)
   std::unordered_map<uint32_t, Image> resolved_;         // key: texture address
   std::unordered_map<uint32_t, Image> targets_;          // key: guest surface
 
@@ -259,6 +273,12 @@ class VulkanRenderer final : public Renderer {
   std::unique_ptr<Etc2DiskCache> etc2_cache_;
   const char* last_upload_path_ = "";
   uint64_t texture_bytes_ = 0;  // texel memory of cached textures (not render targets)
+  uint64_t texture_budget_ = 0;
+  // Frees textures (never one drawn this frame, which the open command buffer
+  // may use; earlier frames have finished: Submit waits). See EvictTextures.
+  void EvictTexture(std::unordered_map<uint64_t, TextureEntry>::iterator it, const char* why);
+  bool EvictLeastRecent(uint64_t keep_key);
+  void EvictTextures(uint64_t keep_key, uint32_t address, uint32_t data_bytes, uint64_t incoming);
   VkDeviceSize storage_align_ = 256, storage_max_range_ = 0;
   VkDescriptorPool decode_pool_ = VK_NULL_HANDLE;
   uint32_t decodes_this_submit_ = 0;
@@ -301,6 +321,12 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
       etc2_threads_ = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
     }
   }
+  {
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    const uint64_t ram = pages > 0 && page > 0 ? uint64_t(pages) * uint64_t(page) : (2ull << 30);
+    const int mb = EnvInt("REPIGGLE2_NATIVE_TEX_BUDGET_MB", 0);
+    texture_budget_ = mb > 0 ? uint64_t(mb) << 20 : std::max<uint64_t>(ram / 16, 64ull << 20);
+  }
   if (!bc_ && !etc2_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_CPU_DXT", 0) == 0) {
     gpu_dxt_ = CreateDecodeObjects();
   }
@@ -309,10 +335,11 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
                                   (etc2_cache_->enabled() ? etc2_cache_->dir() : std::string("off"))
                     : gpu_dxt_ ? "decoded to RGBA8 on the GPU"
                                : "decoded to RGBA8 on the CPU";
-  Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d)",
+  Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d texture_budget=%llu MB)",
       external_ ? "present mode: native frames go to the window"
                 : "mirror mode: the SDK still renders the game",
-      dump_every_, half_pixel_ ? 1 : 0, dxt.c_str(), dxt_swap_);
+      dump_every_, half_pixel_ ? 1 : 0, dxt.c_str(), dxt_swap_,
+      static_cast<unsigned long long>(texture_budget_ >> 20));
   return true;
 }
 
@@ -997,20 +1024,26 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     EndRendering();
     Submit(false);  // the old image may still be referenced by recorded draws
     BeginCmd();
-    texture_bytes_ -= uint64_t(e.image.width) * e.image.height *
-                      (e.image.format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
+    texture_bytes_ -= ImageBytes(e.image);
     DestroyImage(&e.image);
   }
   VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (decode && gpu_dxt_) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   if (!e.image.image) {
-    if (!CreateImage(t.width, t.height, fmt, usage, &e.image)) {
-      LogOnce("teximg", "texture image creation failed");
+    bool created = CreateImage(t.width, t.height, fmt, usage, &e.image);
+    // Out of memory: free what wasn't drawn this frame and try again.
+    while (!created) {
+      DestroyImage(&e.image);  // whatever part was created
+      if (!EvictLeastRecent(e_key_)) break;
+      created = CreateImage(t.width, t.height, fmt, usage, &e.image);
+    }
+    if (!created) {
+      DestroyImage(&e.image);
+      LogOnce("teximg", "texture image creation failed (%ux%u, %.0f MB of textures)", t.width,
+              t.height, double(texture_bytes_) / (1024.0 * 1024.0));
       return false;
     }
-    // BC3 is 1 byte per texel; RGBA8 4; R8 1.
-    texture_bytes_ += uint64_t(t.width) * t.height *
-                      (fmt == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
+    texture_bytes_ += ImageBytes(e.image);
   }
   const VkDeviceSize bytes = (decode && !gpu) ? VkDeviceSize(t.width) * t.height * 4
                                               : VkDeviceSize(dst_row) * rows;
@@ -1079,6 +1112,49 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   return true;
 }
 
+void VulkanRenderer::EvictTexture(std::unordered_map<uint64_t, TextureEntry>::iterator it,
+                                  const char* why) {
+  TextureEntry& v = it->second;
+  texture_bytes_ -= ImageBytes(v.image);
+  Log("texture %08X %ux%u freed (%s; %.0f MB of textures)", v.address, v.image.width,
+      v.image.height, why, double(texture_bytes_) / (1024.0 * 1024.0));
+  DestroyImage(&v.image);
+  textures_.erase(it);
+}
+
+bool VulkanRenderer::EvictLeastRecent(uint64_t keep_key) {
+  auto victim = textures_.end();
+  for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+    if (it->first == keep_key || !it->second.image.image || it->second.used_frame >= frame_) {
+      continue;
+    }
+    if (victim == textures_.end() || it->second.used_frame < victim->second.used_frame) {
+      victim = it;
+    }
+  }
+  if (victim == textures_.end()) return false;
+  EvictTexture(victim, "least recently drawn");
+  return true;
+}
+
+void VulkanRenderer::EvictTextures(uint64_t keep_key, uint32_t address, uint32_t data_bytes,
+                                   uint64_t incoming) {
+  // The game reused this memory for another texture: older ones there are gone.
+  const uint64_t lo = address, hi = uint64_t(address) + data_bytes;
+  for (auto it = textures_.begin(); it != textures_.end();) {
+    auto cur = it++;
+    const TextureEntry& v = cur->second;
+    if (cur->first == keep_key || !v.image.image || v.used_frame >= frame_ || !v.data_bytes) {
+      continue;
+    }
+    if (v.address < hi && lo < uint64_t(v.address) + v.data_bytes) {
+      EvictTexture(cur, "its memory now holds another texture");
+    }
+  }
+  while (texture_bytes_ + incoming > texture_budget_ && EvictLeastRecent(keep_key)) {
+  }
+}
+
 Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
   if (t.format == kFmt8888) {
     // A render-to-texture result: whatever was last resolved to that address.
@@ -1100,6 +1176,7 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
   const uint64_t key = (uint64_t(t.address) << 32) ^ (uint64_t(t.format) << 26) ^
                        (uint64_t(t.width) << 13) ^ t.height;
   TextureEntry& e = textures_[key];
+  e.used_frame = frame_;
   // A sample of the data (start and middle) to notice a different texture
   // loaded at the same address without hashing whole atlases every draw.
   const size_t data_bytes = t.format == kFmtDxt45
@@ -1118,6 +1195,13 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
   e.object = t.object;
   if (upload) {
     const auto t0 = std::chrono::steady_clock::now();
+    if (!e.image.image) {
+      const uint32_t bpt = t.format == kFmtDxt45 && !bc_ && !etc2_ ? 4 : 1;
+      EvictTextures(key, t.address, uint32_t(data_bytes), uint64_t(t.width) * t.height * bpt);
+    }
+    e.address = t.address;
+    e.data_bytes = uint32_t(data_bytes);
+    e_key_ = key;
     if (!UploadTexture(t, e)) return &white_;
     e.content_hash = sample_hash();
     e.uploaded_frame = frame_;
@@ -1417,6 +1501,18 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
 
 void VulkanRenderer::EndFrame(const PresentTarget* target) {
   ++frame_;
+  if (frame_ % 120 == 0) {
+    // After ++frame_, nothing has been drawn with the new frame number yet,
+    // but this frame's command buffer may still be open: only textures last
+    // drawn two or more frames ago are safe here.
+    constexpr uint64_t kIdleFrames = 1800;
+    for (auto it = textures_.begin(); it != textures_.end();) {
+      auto cur = it++;
+      if (cur->second.image.image && cur->second.used_frame + kIdleFrames < frame_) {
+        EvictTexture(cur, "unused for 1800 frames");
+      }
+    }
+  }
   const bool dump = dump_every_ > 0 && dumps_written_ < kMaxDumps && front_address_ &&
                     (frame_ % uint64_t(dump_every_)) == 0;
   if (target) RecordPresent(*target);

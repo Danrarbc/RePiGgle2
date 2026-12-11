@@ -82,7 +82,8 @@ First Pi 4 (2 GB) results, Batocera 44, same input replay as on x86 (156 s):
 
 - Measure frame time (CPU and V3D) and memory on the Pi. First numbers are under Phase 3.
 - The level-load hang above.
-- Memory headroom: ETC2 instead of RGBA8 would cut the 139 MB of textures to about 35 MB.
+- Memory headroom: **ETC2 done** (`fdc4ead`): DXT5 is transcoded once with etcpak and cached on disk. First Pi run: 15 atlases took 1.9 s to transcode in total (largest 4096x4096 170-280 ms each).
+- That run also showed the replay uses 30 atlases (as the x86 log does), not 4: on the Pi the RGBA8 runs had quietly failed to allocate the other 26, which drew blank. Even as ETC2 the 30 come to about 270 MB, and the renderer never freed a texture. **Eviction added:** textures past a budget (1/16 of RAM) are freed least recently drawn first, as are textures unused for 1800 frames and any whose memory the game has loaded another texture into; a failed image allocation evicts and retries.
 - Fix what the measurements show.
 
 ## Rules for this repo
