@@ -5563,6 +5563,13 @@ static std::filesystem::path ResolveConfigPath(const std::filesystem::path& requ
 void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
   ArmStartupEnvWatchdogOnce();
   rex::SetBuildSha(GetAppBuildSha());
+  {
+    // RePiGgle2: where the SDK writes its crash report (fault address, host
+    // and guest PC, registers, last kernel calls). Without a path it writes none.
+    static const std::string crash_path =
+        (GetWritableAppDirectory() / "peggle2_crash.log").string();
+    rex::SetCrashReportPath(crash_path.c_str());
+  }
   rex::ui::Presenter::SetExternalGuestPacerActive(true);
   if (auto drag_arg = GetArgument("game"); drag_arg && !drag_arg->empty()) {
     g_cli_positional_game = *drag_arg;

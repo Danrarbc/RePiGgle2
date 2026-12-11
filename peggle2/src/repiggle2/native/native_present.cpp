@@ -36,6 +36,7 @@
 // SDK headers before native_renderer.h: the SDK's Vulkan header setup
 // (VK_NO_PROTOTYPES, beta extensions) has to come first.
 #include <rex/cvar.h>
+#include <rex/logging/api.h>
 #include <rex/runtime.h>
 #include <rex/system/interfaces/graphics.h>
 #include <rex/ui/flags.h>
@@ -48,6 +49,11 @@
 #include "native_renderer.h"
 
 #include <dlfcn.h>
+#include <signal.h>
+#include <ucontext.h>
+
+#include <cstdio>
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -126,9 +132,57 @@ bool RedirectSetSkip(rex::system::IGraphicsSystem* gs) {
   return true;
 }
 
+// SIGBUS crash reports. On Linux the SDK records SIGSEGV faults (and writes its
+// crash report) but passes SIGBUS straight to its SEH emulation, which re-raises
+// it with no record. This records it the same way, then hands it on unchanged.
+struct sigaction g_previous_sigbus;
+
+void SigbusReporter(int sig, siginfo_t* info, void* context) {
+  uint64_t pc = 0, lr = 0, x0 = 0, x1 = 0, x19 = 0, x20 = 0;
+#if defined(__aarch64__)
+  const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
+  pc = mc.pc;
+  lr = mc.regs[30];
+  x0 = mc.regs[0];
+  x1 = mc.regs[1];
+  x19 = mc.regs[19];
+  x20 = mc.regs[20];
+#elif defined(__x86_64__)
+  const auto& mc = static_cast<ucontext_t*>(context)->uc_mcontext;
+  pc = uint64_t(mc.gregs[REG_RIP]);
+#endif
+  // dladdr isn't async-signal-safe, but the process is about to die anyway.
+  char sym[256] = {};
+  Dl_info di{};
+  if (pc && dladdr(reinterpret_cast<void*>(pc), &di) && di.dli_fname) {
+    const char* base = std::strrchr(di.dli_fname, '/');
+    std::snprintf(sym, sizeof(sym), "%s%s%s+0x%llx", base ? base + 1 : di.dli_fname,
+                  di.dli_sname ? ":" : "", di.dli_sname ? di.dli_sname : "",
+                  static_cast<unsigned long long>(
+                      pc - reinterpret_cast<uintptr_t>(di.dli_sname ? di.dli_saddr
+                                                                    : di.dli_fbase)));
+  }
+  rex::RecordGuestSignalFault(sig, info ? reinterpret_cast<uint64_t>(info->si_addr) : 0, pc, lr,
+                              0, 0, 0, sym[0] ? sym : nullptr, nullptr, x0, x1, x19, x20);
+  sigaction(SIGBUS, &g_previous_sigbus, nullptr);  // the fault repeats on return
+}
+
+void InstallSigbusReporter() {
+  static bool installed = false;
+  if (installed) return;
+  installed = true;
+  struct sigaction sa{};
+  sa.sa_sigaction = SigbusReporter;
+  sa.sa_flags = SA_SIGINFO;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGBUS, &sa, &g_previous_sigbus);
+}
+
 }  // namespace
 
 bool GetSdkDevice(ExternalDevice* out) {
+  // Installed here, after the SDK's own handlers, so it runs first.
+  InstallSigbusReporter();
   auto* presenter = SdkPresenter();
   if (!presenter) {
     Log("present mode: no Vulkan presenter (is the graphics API set to Vulkan?)");
