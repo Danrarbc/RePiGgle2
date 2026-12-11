@@ -98,8 +98,16 @@ bool RedirectSetSkip(rex::system::IGraphicsSystem* gs) {
   } rep;
   static_assert(sizeof(pmf) == sizeof(rep), "unexpected member function pointer size");
   std::memcpy(&rep, &pmf, sizeof(rep));
+#if defined(__aarch64__) || defined(__arm__)
+  // ARM C++ ABI: the virtual flag is the low bit of adj (adj = 2*this_adjust + 1)
+  // and ptr is the plain byte offset into the vtable.
+  if (!(rep.adj & 1) || (rep.adj >> 1) != 0) return false;
+  const size_t slot = rep.ptr / sizeof(void*);
+#else
+  // Itanium C++ ABI (x86-64): ptr = 1 + byte offset into the vtable.
   if (!(rep.ptr & 1) || rep.adj != 0) return false;
   const size_t slot = (rep.ptr - 1) / sizeof(void*);
+#endif
   void** vtable = *reinterpret_cast<void***>(gs);
   void* current = vtable[slot];
   if (current == reinterpret_cast<void*>(&ForcedSetSkip)) return true;
