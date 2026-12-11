@@ -1,7 +1,10 @@
 // RePiGgle2 native renderer: Vulkan implementation. See native_renderer.h.
 //
-// Deliberately simple for Phase 2a: one command buffer per frame, submitted
-// and waited on at EndFrame; conservative barriers; dedicated allocations.
+// Two frame slots (command buffer, fence, descriptor pools): a submit doesn't
+// wait for the GPU, so the game records frame N+1 while the GPU draws frame N.
+// Staging and vertex memory are rings shared by the slots; an allocation that
+// would overwrite memory the other slot's submission still reads waits for it.
+// Conservative barriers; dedicated allocations.
 // It only has to match what the game draws, and the Pi's V3DV limits are
 // respected from the start: no bindless, no descriptor indexing, no geometry
 // or tessellation, 160 bytes of push constants, dynamic rendering.
@@ -204,7 +207,14 @@ class VulkanRenderer final : public Renderer {
   // Per-frame command flow.
   void BeginCmd();
   void Submit(bool dump);
+  void SubmitAndWaitIdle();  // before destroying something recorded work may use
   void Flush();
+  void WaitSlot(int i);       // wait for slot i's submission and reset its pools
+  void WaitOtherSlots();
+  void UseSlot(int i);
+  using Range = std::pair<VkDeviceSize, VkDeviceSize>;  // [begin, end)
+  bool RingAlloc(const Buffer& buf, VkDeviceSize* head, bool vertex_ring,
+                 VkDeviceSize size, VkDeviceSize align, VkDeviceSize* offset);
   void BeginRendering();
   void EndRendering();
   void Transition(Image& im, VkImageLayout layout);
@@ -229,13 +239,30 @@ class VulkanRenderer final : public Renderer {
   PFN_vkCmdBeginRenderingKHR cmd_begin_rendering_ = nullptr;
   PFN_vkCmdEndRenderingKHR cmd_end_rendering_ = nullptr;
 
+  struct Slot {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkDescriptorPool decode_pool = VK_NULL_HANDLE;
+    bool pending = false;          // submitted, fence not yet waited on
+    std::vector<Range> staging;    // ring memory its commands read
+    std::vector<Range> vertices;
+  };
+  static constexpr int kSlots = 2;
+  Slot slots_[kSlots];
+  int cur_ = 0;
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+  // The current slot's objects (see UseSlot).
   VkCommandBuffer cmd_ = VK_NULL_HANDLE;
   VkFence fence_ = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
   Buffer staging_, vertices_, readback_;
-  VkDeviceSize staging_used_ = 0, vertices_used_ = 0;
+  VkDeviceSize staging_head_ = 0, vertex_head_ = 0;
   bool cmd_open_ = false;
+  // Statistics, logged every kStatsFrames frames.
+  uint64_t stat_passes_ = 0, stat_draws_ = 0, stat_submits_ = 0, stat_waits_ = 0;
+  double stat_wait_ms_ = 0.0;
+  std::chrono::steady_clock::time_point stat_t0_ = std::chrono::steady_clock::now();
 
   VkSampler sampler_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout set_layout_sprite_ = VK_NULL_HANDLE;
@@ -554,16 +581,20 @@ bool VulkanRenderer::CreateFrameResources() {
   cai.commandPool = cmd_pool_;
   cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
   cai.commandBufferCount = 1;
-  if (vkAllocateCommandBuffers(device_, &cai, &cmd_) != VK_SUCCESS) return false;
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-  if (vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) return false;
-
   VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxSetsPerFrame * 3};
   VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dpi.maxSets = kMaxSetsPerFrame;
   dpi.poolSizeCount = 1;
   dpi.pPoolSizes = &ps;
-  if (vkCreateDescriptorPool(device_, &dpi, nullptr, &desc_pool_) != VK_SUCCESS) return false;
+  for (Slot& sl : slots_) {
+    if (vkAllocateCommandBuffers(device_, &cai, &sl.cmd) != VK_SUCCESS ||
+        vkCreateFence(device_, &fci, nullptr, &sl.fence) != VK_SUCCESS ||
+        vkCreateDescriptorPool(device_, &dpi, nullptr, &sl.desc_pool) != VK_SUCCESS) {
+      return false;
+    }
+  }
+  UseSlot(0);
 
   if (!CreateBuffer(kStagingSize,
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -790,15 +821,14 @@ void VulkanRenderer::Submit(bool dump) {
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd_;
   QueueSubmit(si);
-  vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-  vkResetFences(device_, 1, &fence_);
-  vkResetCommandBuffer(cmd_, 0);
-  vkResetDescriptorPool(device_, desc_pool_, 0);
-  if (decode_pool_) vkResetDescriptorPool(device_, decode_pool_, 0);
-  decodes_this_submit_ = 0;
+  ++stat_submits_;
+  slots_[cur_].pending = true;
   cmd_open_ = false;
-  staging_used_ = 0;
-  vertices_used_ = 0;
+  if (front) WaitSlot(cur_);  // the dump reads the copy back now
+  // Record into the other slot; its previous submission must be done first.
+  UseSlot((cur_ + 1) % kSlots);
+  WaitSlot(cur_);
+  decodes_this_submit_ = 0;
 
   if (front) {
     char name[64];
@@ -821,6 +851,75 @@ void VulkanRenderer::Submit(bool dump) {
       Log("wrote %s", name);
     }
   }
+}
+
+void VulkanRenderer::UseSlot(int i) {
+  cur_ = i;
+  cmd_ = slots_[i].cmd;
+  fence_ = slots_[i].fence;
+  desc_pool_ = slots_[i].desc_pool;
+  decode_pool_ = slots_[i].decode_pool;
+}
+
+void VulkanRenderer::WaitSlot(int i) {
+  Slot& sl = slots_[i];
+  if (!sl.pending) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+  stat_wait_ms_ +=
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  ++stat_waits_;
+  vkResetFences(device_, 1, &sl.fence);
+  vkResetCommandBuffer(sl.cmd, 0);
+  vkResetDescriptorPool(device_, sl.desc_pool, 0);
+  if (sl.decode_pool) vkResetDescriptorPool(device_, sl.decode_pool, 0);
+  sl.staging.clear();
+  sl.vertices.clear();
+  sl.pending = false;
+}
+
+void VulkanRenderer::WaitOtherSlots() {
+  for (int i = 0; i < kSlots; ++i) {
+    if (i != cur_) WaitSlot(i);
+  }
+}
+
+void VulkanRenderer::SubmitAndWaitIdle() {
+  Submit(false);
+  WaitOtherSlots();
+}
+
+// Allocates from the staging or vertex ring for the current slot. Returns
+// false if the allocation would overwrite memory the current slot's own
+// commands use (the caller flushes and retries); waits for another slot whose
+// submission still reads the memory.
+bool VulkanRenderer::RingAlloc(const Buffer& buf, VkDeviceSize* head, bool vertex_ring,
+                               VkDeviceSize size, VkDeviceSize align, VkDeviceSize* offset) {
+  if (size > buf.size) return false;
+  VkDeviceSize o = (*head + align - 1) / align * align;
+  if (o + size > buf.size) o = 0;  // wrap
+  auto overlaps = [&](const std::vector<Range>& rs) {
+    for (const Range& r : rs) {
+      if (o < r.second && r.first < o + size) return true;
+    }
+    return false;
+  };
+  auto ranges = [&](Slot& sl) -> std::vector<Range>& {
+    return vertex_ring ? sl.vertices : sl.staging;
+  };
+  std::vector<Range>& own = ranges(slots_[cur_]);
+  if (overlaps(own)) return false;
+  for (int i = 0; i < kSlots; ++i) {
+    if (i != cur_ && slots_[i].pending && overlaps(ranges(slots_[i]))) WaitSlot(i);
+  }
+  if (!own.empty() && own.back().second <= o && o - own.back().second < align) {
+    own.back().second = o + size;
+  } else {
+    own.push_back({o, o + size});
+  }
+  *head = o + size;
+  *offset = o;
+  return true;
 }
 
 void VulkanRenderer::Flush() {
@@ -862,6 +961,7 @@ void VulkanRenderer::BeginRendering() {
   ri.pColorAttachments = &ca;
   cmd_begin_rendering_(cmd_, &ri);
   rendering_ = true;
+  ++stat_passes_;
 }
 
 void VulkanRenderer::EndRendering() {
@@ -872,14 +972,9 @@ void VulkanRenderer::EndRendering() {
 
 bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align) {
   if (size > staging_.size) return false;
-  VkDeviceSize start = (staging_used_ + align - 1) / align * align;
-  if (start + size > staging_.size) {
-    Flush();
-    start = 0;
-  }
-  *offset = start;
-  staging_used_ = start + size;
-  return true;
+  if (RingAlloc(staging_, &staging_head_, false, size, align, offset)) return true;
+  Flush();
+  return RingAlloc(staging_, &staging_head_, false, size, align, offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -903,7 +998,10 @@ bool VulkanRenderer::CreateDecodeObjects() {
   dpi.maxSets = kMaxDecodesPerFrame;
   dpi.poolSizeCount = 2;
   dpi.pPoolSizes = ps;
-  if (vkCreateDescriptorPool(device_, &dpi, nullptr, &decode_pool_) != VK_SUCCESS) return false;
+  for (Slot& sl : slots_) {
+    if (vkCreateDescriptorPool(device_, &dpi, nullptr, &sl.decode_pool) != VK_SUCCESS) return false;
+  }
+  decode_pool_ = slots_[cur_].decode_pool;
 
   VkDescriptorSetLayoutBinding b[2] = {
       {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1023,7 +1121,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   if (e.image.image && (e.image.width != t.width || e.image.height != t.height ||
                         e.image.format != fmt)) {
     EndRendering();
-    Submit(false);  // the old image may still be referenced by recorded draws
+    SubmitAndWaitIdle();  // the old image may still be referenced by recorded draws
     BeginCmd();
     texture_bytes_ -= ImageBytes(e.image);
     DestroyImage(&e.image);
@@ -1116,6 +1214,9 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
 void VulkanRenderer::EvictTexture(std::unordered_map<uint64_t, TextureEntry>::iterator it,
                                   const char* why) {
   TextureEntry& v = it->second;
+  // Not drawn in the frame being recorded, but the previous frame's
+  // submission may still be sampling it.
+  WaitOtherSlots();
   texture_bytes_ -= ImageBytes(v.image);
   Log("texture %08X %ux%u freed (%s; %.0f MB of textures)", v.address, v.image.width,
       v.image.height, why, double(texture_bytes_) / (1024.0 * 1024.0));
@@ -1233,7 +1334,7 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
   if (rt_ == &im && im.width == width && im.height == height) return;
   EndRendering();
   if (im.image && (im.width != width || im.height != height)) {
-    Submit(false);
+    SubmitAndWaitIdle();
     DestroyImage(&im);
   }
   if (!im.image) {
@@ -1303,24 +1404,29 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
   // descriptor pool, so it has to happen before the set is allocated.
   const VkDeviceSize vbytes = VkDeviceSize(d.vertex_count) * d.stride;
   if (vbytes > vertices_.size) return;
-  if (vertices_used_ + vbytes > vertices_.size) Flush();
+  VkDeviceSize vertex_offset;
+  if (!RingAlloc(vertices_, &vertex_head_, true, vbytes, 16, &vertex_offset)) {
+    Flush();
+    if (!RingAlloc(vertices_, &vertex_head_, true, vbytes, 16, &vertex_offset)) return;
+  }
 
-  // Descriptor set (a failed allocation means the pool is spent: flush, which
-  // also empties the vertex ring, and retry).
+  // Descriptor set (a failed allocation means the pool is spent: flush to the
+  // other slot and retry; the vertices then go in the new slot's ring space).
   const bool video = d.ps == PixelShader::kVideo;
   VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  dai.descriptorPool = desc_pool_;
   dai.descriptorSetCount = 1;
   dai.pSetLayouts = video ? &set_layout_video_ : &set_layout_sprite_;
+  dai.descriptorPool = desc_pool_;
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) {
     Flush();
+    dai.descriptorPool = desc_pool_;
     if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) return;
+    if (!RingAlloc(vertices_, &vertex_head_, true, vbytes, 16, &vertex_offset)) return;
   }
+  ++stat_draws_;
 
-  const VkDeviceSize vertex_offset = vertices_used_;
   std::memcpy(vertices_.map + vertex_offset, d.vertices, vbytes);
-  vertices_used_ = (vertex_offset + vbytes + 15) & ~VkDeviceSize(15);
   VkDescriptorImageInfo ii[3];
   VkWriteDescriptorSet w[3];
   for (int i = 0; i < ntex; ++i) {
@@ -1370,7 +1476,7 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
   EndRendering();
   Image& dst = resolved_[dest_address];
   if (dst.image && (dst.width != dest_w || dst.height != dest_h)) {
-    Submit(false);
+    SubmitAndWaitIdle();
     BeginCmd();
     DestroyImage(&dst);
   }
@@ -1461,6 +1567,7 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
   VkDescriptorSet set = VK_NULL_HANDLE;
   if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) {
     Flush();
+    dai.descriptorPool = desc_pool_;
     if (vkAllocateDescriptorSets(device_, &dai, &set) != VK_SUCCESS) return;
   }
   BeginCmd();
@@ -1518,6 +1625,19 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
                     (frame_ % uint64_t(dump_every_)) == 0;
   if (target) RecordPresent(*target);
   if (cmd_open_) Submit(dump);
+  constexpr uint64_t kStatsFrames = 300;
+  if (frame_ % kStatsFrames == 0) {
+    const auto now = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(now - stat_t0_).count();
+    const double n = double(kStatsFrames);
+    Log("frames %llu: %.1f fps; per frame %.1f draws, %.1f passes, %.2f submits, "
+        "%.2f ms waiting for the GPU (%.2f waits)",
+        static_cast<unsigned long long>(frame_), secs > 0 ? n / secs : 0.0, stat_draws_ / n,
+        stat_passes_ / n, stat_submits_ / n, stat_wait_ms_ / n, stat_waits_ / n);
+    stat_draws_ = stat_passes_ = stat_submits_ = stat_waits_ = 0;
+    stat_wait_ms_ = 0.0;
+    stat_t0_ = now;
+  }
 }
 
 }  // namespace
