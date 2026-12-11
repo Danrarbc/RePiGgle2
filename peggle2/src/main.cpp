@@ -70,6 +70,7 @@
 #include "peggle2_app.h"
 #include "cheats.h"
 #include "rex_engine_monitor.h"
+#include "repiggle2/thread_dump.h"
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
 
@@ -871,6 +872,10 @@ struct ScopedMainThreadStage {
     if (g_main_xthread_tid.load(std::memory_order_relaxed) == 0) {
       g_main_xthread_tid.store(static_cast<uint32_t>(GetCurrentThreadId()),
                                std::memory_order_relaxed);
+    }
+#elif defined(__linux__)
+    if (g_main_xthread_tid.load(std::memory_order_relaxed) == 0) {
+      g_main_xthread_tid.store(repiggle2::CurrentKernelTid(), std::memory_order_relaxed);
     }
 #endif
   }
@@ -3978,6 +3983,11 @@ static void WriteGuestHangLog(const rex::RexBootTelemetrySnapshot& boot_tel, uin
 #ifdef _WIN32
   WriteResolvedWinStack(f, "Main XThread Stack", main_pcs, main_frames);
   WriteResolvedWinStack(f, "CommandProcessor::WorkerThreadMain Stack", cp_pcs, cp_frames);
+#elif defined(__linux__)
+  // RePiGgle2: every thread's native stack (= guest call chain for guest
+  // threads), CPU use and kernel wait, to see what the main thread waits on.
+  std::fflush(f);
+  repiggle2::WriteAllThreadStacks(f, g_main_xthread_tid.load(std::memory_order_relaxed));
 #endif
   std::fflush(f);
   std::fclose(f);
@@ -5625,6 +5635,10 @@ void Peggle2App::OnConfigurePaths(rex::PathConfig& paths) {
         (GetWritableAppDirectory() / "peggle2_crash.log").string();
     rex::SetCrashReportPath(crash_path.c_str());
   }
+  // RePiGgle2: stdout usually goes to a file; line buffering keeps the log
+  // when the process is killed (a hung run has to be quit by hand).
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  repiggle2::InstallThreadDumpHandler();
   rex::ui::Presenter::SetExternalGuestPacerActive(true);
   if (auto drag_arg = GetArgument("game"); drag_arg && !drag_arg->empty()) {
     g_cli_positional_game = *drag_arg;

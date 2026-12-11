@@ -37,6 +37,9 @@ set(PEGGLE2_SOURCES
     src/rex_engine_monitor.cpp
 )
 
+# RePiGgle2: native stack dump of every thread in hang reports (Linux).
+list(APPEND PEGGLE2_SOURCES src/repiggle2/thread_dump.cpp)
+
 # RePiGgle2 Phase 1: log the game's Direct3D calls while still rendering
 # through the SDK GPU path. See src/repiggle2/shadow_hooks.cpp.
 option(REPIGGLE2_SHADOW_HOOKS "Build the RePiGgle2 Direct3D shadow hooks" OFF)
