@@ -72,6 +72,7 @@
 #include "rex_engine_monitor.h"
 #include "repiggle2/thread_dump.h"
 #include "repiggle2/loader_dump.h"
+#include "repiggle2/io_trace.h"
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
 
@@ -3998,6 +3999,7 @@ static void WriteGuestHangLog(const rex::RexBootTelemetrySnapshot& boot_tel, uin
       break;
     }
   }
+  repiggle2::WriteIoTrace(f);
 #endif
   std::fflush(f);
   std::fclose(f);
