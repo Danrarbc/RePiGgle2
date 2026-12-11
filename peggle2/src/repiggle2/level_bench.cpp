@@ -150,6 +150,31 @@ void FindLevels(uint8_t* base, uint32_t known) {
   }
 }
 
+// A screenshot of the next frame, as <dir>/<name>.ppm (no-op without the
+// native renderer or with REPIGGLE2_BENCH_SHOTS empty).
+void Shot(const std::string& name) {
+#if REPIGGLE2_NATIVE
+  if (g_shot_dir.empty()) return;
+  if (auto* r = repiggle2::native::Renderer::Get()) {
+    std::string n = name;
+    for (char& c : n) {
+      if (c == '/' || c == '\\') c = '_';
+    }
+    r->RequestScreenshot(g_shot_dir + "/" + n + ".ppm");
+  }
+#else
+  (void)name;
+#endif
+}
+
+// Menu-step screenshots, numbered in order, to see what the pause menu did.
+void StepShot(const char* what) {
+  static int n = 0;
+  char buf[96];
+  std::snprintf(buf, sizeof buf, "step-%02d-%s", n++, what);
+  Shot(buf);
+}
+
 void Press(uint16_t buttons, int polls = 6) {
   g_pad.store(buttons);
   g_pad_polls.store(polls);
@@ -286,23 +311,14 @@ void Tick(uint64_t now) {
       break;
 
     case Stage::kMeasure:
-#if REPIGGLE2_NATIVE
       // One screenshot per level, to check the level shown is the one asked
       // for (REPIGGLE2_BENCH_SHOTS: folder, default bench-shots; empty: none).
-      if (!g_shot_taken && !g_shot_dir.empty() && in_stage >= 5000) {
+      if (!g_shot_taken && in_stage >= 5000) {
         g_shot_taken = true;
-        if (auto* r = repiggle2::native::Renderer::Get()) {
-          std::string base_name = g_levels[g_current].file;
-          for (char& c : base_name) {
-            if (c == '/' || c == '\\') c = '_';
-          }
-          char path[512];
-          std::snprintf(path, sizeof path, "%s/%03d-%s.ppm", g_shot_dir.c_str(), g_current,
-                        base_name.c_str());
-          r->RequestScreenshot(path);
-        }
+        char num[16];
+        std::snprintf(num, sizeof num, "%03d-", g_current);
+        Shot(num + g_levels[g_current].file);
       }
-#endif
       if (in_stage >= uint64_t(g_seconds) * 1000) {
         std::fprintf(stderr, "[RP2-BENCH] level %d: measure end\n", g_current);
         if (g_next >= g_end) {
@@ -323,6 +339,7 @@ void Tick(uint64_t now) {
       // reading pixels, which the native renderer doesn't feed).
       if (!ticking && in_stage > 800) {
         std::fprintf(stderr, "[RP2-BENCH] paused (screen %d): Down to Restart\n", int(screen));
+        StepShot("paused");
         Enter(Stage::kRestartSelect, now);
         Press(kBtnDown, 4);
       } else if (in_stage > 4000) {
@@ -340,6 +357,7 @@ void Tick(uint64_t now) {
     case Stage::kRestartSelect:
       if (in_stage > 600) {
         std::fprintf(stderr, "[RP2-BENCH] choosing Restart\n");
+        StepShot("after-down");
         Press(kBtnA, 4);
         g_restart_ms = now;
         g_load_seen.store(false);
@@ -364,6 +382,7 @@ void Tick(uint64_t now) {
         // Still paused with no reload: maybe a confirmation. Take the default.
         ++g_confirms;
         std::fprintf(stderr, "[RP2-BENCH] no reload yet (screen %d): A (%d)\n", int(screen), g_confirms);
+        StepShot("no-reload");
         Press(kBtnA, 4);
       } else if (in_stage > 20000) {
         Finish(4, "Restart did not reload the level (no call to the level loader)");
