@@ -27,6 +27,12 @@
 //   REPIGGLE2_NATIVE_TEXCACHE    keep transcoded ETC2 textures on disk: a folder,
 //                                or "on" for the default one (default off: see
 //                                DefaultEtc2CacheDir)
+//   REPIGGLE2_NATIVE_CLEAR_LOAD  1 (default): a pass that starts with a clear
+//                                clears as it loads (no read of the old
+//                                contents); 0 loads and then clears
+//   REPIGGLE2_NATIVE_DIRECT_PRESENT  1 (default): when the game never samples
+//                                the frame's resolve address, present straight
+//                                from the render target and skip the copy
 //   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
 //                                N frames (default 300; 0 = off)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
@@ -217,7 +223,11 @@ class VulkanRenderer final : public Renderer {
   using Range = std::pair<VkDeviceSize, VkDeviceSize>;  // [begin, end)
   bool RingAlloc(const Buffer& buf, VkDeviceSize* head, bool vertex_ring,
                  VkDeviceSize size, VkDeviceSize align, VkDeviceSize* offset);
-  void BeginRendering();
+  // area: the pass's render area (default the whole target); clear: start
+  // the pass by clearing the area to this colour instead of loading it.
+  void BeginRendering(const VkRect2D* area = nullptr, const VkClearColorValue* clear = nullptr);
+  VkRect2D TargetRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const;
+  static bool Contains(const VkRect2D& outer, const VkRect2D& inner);
   void EndRendering();
   void Transition(Image& im, VkImageLayout layout);
 
@@ -301,6 +311,14 @@ class VulkanRenderer final : public Renderer {
 
   Image* rt_ = nullptr;
   bool rendering_ = false;
+  VkRect2D pass_area_{};
+  bool clear_load_ = true;
+  bool direct_present_ = true;
+  // Frame presented straight from a render target (direct present), else null.
+  Image* front_rt_ = nullptr;
+  uint32_t front_w_ = 0, front_h_ = 0;
+  std::unordered_set<uint32_t> sampled_resolves_;  // resolve addresses the game samples
+  uint64_t stat_clear_passes_ = 0, stat_copies_ = 0, stat_direct_ = 0;
   uint32_t vp_x_ = 0, vp_y_ = 0, vp_w_ = 1280, vp_h_ = 720;
   uint32_t front_address_ = 0;
   uint64_t frame_ = 0;
@@ -359,6 +377,8 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
   stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 300);
+  clear_load_ = EnvInt("REPIGGLE2_NATIVE_CLEAR_LOAD", 1) != 0;
+  direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
   {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys_, &props);
@@ -1014,17 +1034,33 @@ void VulkanRenderer::Transition(Image& im, VkImageLayout layout) {
   im.layout = layout;
 }
 
-void VulkanRenderer::BeginRendering() {
+VkRect2D VulkanRenderer::TargetRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
+  const uint32_t cx = std::min(x, rt_->width), cy = std::min(y, rt_->height);
+  return {{int32_t(cx), int32_t(cy)}, {std::min(w, rt_->width - cx), std::min(h, rt_->height - cy)}};
+}
+
+bool VulkanRenderer::Contains(const VkRect2D& o, const VkRect2D& i) {
+  return i.offset.x >= o.offset.x && i.offset.y >= o.offset.y &&
+         i.offset.x + int64_t(i.extent.width) <= o.offset.x + int64_t(o.extent.width) &&
+         i.offset.y + int64_t(i.extent.height) <= o.offset.y + int64_t(o.extent.height);
+}
+
+void VulkanRenderer::BeginRendering(const VkRect2D* area, const VkClearColorValue* clear) {
   if (rendering_ || !rt_) return;
   BeginCmd();
+  // A pass that clears its whole area has no use for the old contents there:
+  // only those parts of the target are written (Vulkan keeps the rest).
   Transition(*rt_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
   VkRenderingAttachmentInfoKHR ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR};
   ca.imageView = rt_->view;
   ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  ca.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+  if (clear) ca.clearValue.color = *clear;
   ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   VkRenderingInfoKHR ri{VK_STRUCTURE_TYPE_RENDERING_INFO_KHR};
-  ri.renderArea = {{0, 0}, {rt_->width, rt_->height}};
+  pass_area_ = area ? *area : VkRect2D{{0, 0}, {rt_->width, rt_->height}};
+  if (clear) ++stat_clear_passes_;
+  ri.renderArea = pass_area_;
   ri.layerCount = 1;
   ri.colorAttachmentCount = 1;
   ri.pColorAttachments = &ca;
@@ -1037,7 +1073,7 @@ void VulkanRenderer::EndRendering() {
   if (!rendering_) return;
   cmd_end_rendering_(cmd_);
   rendering_ = false;
-  Mark(rt_ && rt_->width == 1280 && rt_->height == 720 ? kMarkMainPass : kMarkOtherPass);
+  Mark(rt_ && rt_->width >= 1280 ? kMarkMainPass : kMarkOtherPass);
 }
 
 bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align) {
@@ -1335,6 +1371,9 @@ void VulkanRenderer::EvictTextures(uint64_t keep_key, uint32_t address, uint32_t
 Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
   if (t.format == kFmt8888) {
     // A render-to-texture result: whatever was last resolved to that address.
+    if (sampled_resolves_.insert(t.address).second && t.address == front_address_ && front_rt_) {
+      Log("frame resolve %08X is sampled as a texture: copying it from now on", t.address);
+    }
     auto it = resolved_.find(t.address);
     if (it == resolved_.end()) {
       LogOnce("unresolved-" + std::to_string(t.address),
@@ -1443,6 +1482,18 @@ void VulkanRenderer::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 
 void VulkanRenderer::Clear(uint32_t flags, uint32_t argb) {
   if (!rt_ || !(flags & 1)) return;  // D3DCLEAR_TARGET
+  const VkRect2D area = TargetRect(vp_x_, vp_y_, vp_w_, vp_h_);
+  if (!area.extent.width || !area.extent.height) return;
+  if (!rendering_ && clear_load_) {
+    VkClearColorValue c{};
+    c.float32[0] = float((argb >> 16) & 255) / 255.0f;
+    c.float32[1] = float((argb >> 8) & 255) / 255.0f;
+    c.float32[2] = float(argb & 255) / 255.0f;
+    c.float32[3] = float(argb >> 24) / 255.0f;
+    BeginRendering(&area, &c);
+    return;
+  }
+  if (rendering_ && !Contains(pass_area_, area)) EndRendering();
   BeginRendering();
   VkClearAttachment ca{};
   ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1519,6 +1570,9 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
   VkPipeline pipe = GetPipeline(d.ps, d.topology, d.blend);
   if (!pipe) return;
 
+  const VkRect2D sc = TargetRect(vp_x_, vp_y_, vp_w_, vp_h_);
+  // Drawing outside a pass's render area is undefined: start a full pass.
+  if (rendering_ && !Contains(pass_area_, sc)) EndRendering();
   BeginRendering();
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
   VkPipelineLayout layout = video ? layout_video_ : layout_sprite_;
@@ -1528,9 +1582,6 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
   // viewport height.
   VkViewport vp{float(vp_x_), float(vp_y_ + vp_h_), float(vp_w_), -float(vp_h_), 0.0f, 1.0f};
   vkCmdSetViewport(cmd_, 0, 1, &vp);
-  const uint32_t sx = std::min(vp_x_, rt_->width), sy = std::min(vp_y_, rt_->height);
-  VkRect2D sc{{int32_t(sx), int32_t(sy)},
-              {std::min(vp_w_, rt_->width - sx), std::min(vp_h_, rt_->height - sy)}};
   vkCmdSetScissor(cmd_, 0, 1, &sc);
 
   PushBlock pb{};
@@ -1552,6 +1603,16 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
 void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h,
                              bool is_frame) {
   if (!rt_ || !dest_address || !dest_w || !dest_h) return;
+  if (is_frame && direct_present_ && !sampled_resolves_.count(dest_address)) {
+    // Nothing samples the frame: the present pass reads the target itself.
+    front_address_ = dest_address;
+    front_rt_ = rt_;
+    front_w_ = std::min(dest_w, rt_->width);
+    front_h_ = std::min(dest_h, rt_->height);
+    ++stat_direct_;
+    return;
+  }
+  ++stat_copies_;
   BeginCmd();
   EndRendering();
   Image& dst = resolved_[dest_address];
@@ -1577,7 +1638,10 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
   Transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   Mark(kMarkResolve);
-  if (is_frame) front_address_ = dest_address;
+  if (is_frame) {
+    front_address_ = dest_address;
+    front_rt_ = nullptr;
+  }
 }
 
 VkPipeline VulkanRenderer::GetPresentPipeline(VkFormat format) {
@@ -1636,9 +1700,18 @@ VkPipeline VulkanRenderer::GetPresentPipeline(VkFormat format) {
 }
 
 void VulkanRenderer::RecordPresent(const PresentTarget& t) {
-  auto it = resolved_.find(front_address_);
-  if (it == resolved_.end()) return;
-  Image& src = it->second;
+  Image* srcp = front_rt_;
+  float uv_scale[2] = {1.0f, 1.0f};
+  if (srcp) {
+    if (!srcp->image) return;
+    uv_scale[0] = float(front_w_) / float(srcp->width);
+    uv_scale[1] = float(front_h_) / float(srcp->height);
+  } else {
+    auto it = resolved_.find(front_address_);
+    if (it == resolved_.end()) return;
+    srcp = &it->second;
+  }
+  Image& src = *srcp;
   VkPipeline pipe = GetPresentPipeline(t.format);
   if (!pipe) return;
   VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1679,6 +1752,8 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
   vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
   vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_sprite_, 0, 1, &set, 0,
                           nullptr);
+  vkCmdPushConstants(cmd_, layout_sprite_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                     0, sizeof(uv_scale), uv_scale);
   VkViewport vp{0.0f, 0.0f, float(t.width), float(t.height), 0.0f, 1.0f};
   vkCmdSetViewport(cmd_, 0, 1, &vp);
   VkRect2D sc{{0, 0}, {t.width, t.height}};
@@ -1720,6 +1795,9 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
         stat_gpu_samples_ ? stat_gpu_ms_ / double(stat_gpu_samples_) * (stat_submits_ / n) : 0.0,
         stat_wait_ms_ / n, stat_uploads_ / n, stat_upload_bytes_ / n / 1024.0,
         stat_upload_ms_ / n);
+    Log("  passes started by a clear %.2f, frame copies %.2f, direct presents %.2f per frame",
+        stat_clear_passes_ / n, stat_copies_ / n, stat_direct_ / n);
+    stat_clear_passes_ = stat_copies_ = stat_direct_ = 0;
     if (stat_gpu_samples_) {
       Log("  GPU per frame: main-target passes %.2f, other passes %.2f, resolves %.2f, "
           "uploads %.2f, present %.2f, rest %.2f ms",
