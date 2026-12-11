@@ -1958,7 +1958,20 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
       return;
     }
     ++stat_held_;
-    if (stats_frames_ > 0 && !is_frame) CompareWithPrevious(dest_address);
+    if (stats_frames_ > 0 && !is_frame) {
+      static int held_logs = 0;
+      if (held_logs < 40 && frame_ > 2000) {
+        ++held_logs;
+        auto pv = prev_ops_.find(dest_address);
+        Log("held pass frame %llu: rt %ux%u -> %08X %ux%u, %zu ops (previous for this address: "
+            "%zd), reproducible %d, first op %s",
+            static_cast<unsigned long long>(frame_), rt_->width, rt_->height, dest_address,
+            dest_w, dest_h, capture_ops_.size(),
+            pv == prev_ops_.end() ? ssize_t(-1) : ssize_t(pv->second.size()), int(reproducible),
+            capture_ops_.empty() ? "-" : capture_ops_.front().clear ? "clear" : "draw");
+      }
+      CompareWithPrevious(dest_address);
+    }
     const uint64_t pass_hash = capture_hash_;
     FlushCapture();
     if (reproducible) {
