@@ -34,6 +34,10 @@
 //                                the frame's resolve address, present straight
 //                                from the render target and skip the copy
 //   REPIGGLE2_NATIVE_DRAWLIST_FRAME  log every draw of this frame (default 0 = off)
+//   REPIGGLE2_NATIVE_SKIP_UNCHANGED  1 (default): a pass the game resolves into a
+//                                texture is held back until the resolve, and
+//                                skipped (with the resolve) when everything it
+//                                uses is the same as last time; 0 turns it off
 //   REPIGGLE2_NATIVE_STATS_FRAMES  log fps, draws, GPU time and uploads every
 //                                N frames (default 300; 0 = off)
 //   REPIGGLE2_NATIVE_TEX_BUDGET_MB  texture memory to keep (default 1/16 of
@@ -195,6 +199,8 @@ class VulkanRenderer final : public Renderer {
   void SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h) override;
   void Clear(uint32_t flags, uint32_t argb) override;
   void Draw(const DrawDesc& d) override;
+  void DrawNow(const DrawDesc& d);
+  void ClearNow(uint32_t flags, uint32_t argb);
   void Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h, bool is_frame) override;
   void EndFrame(const PresentTarget* target) override;
   bool HasFrame() const override { return front_address_ != 0; }
@@ -335,6 +341,38 @@ class VulkanRenderer final : public Renderer {
   int TargetId(const Image* im);
   double EstimatePixels(const DrawDesc& d) const;
   uint64_t drawlist_frame_ = 0;
+
+  // Held-back passes (REPIGGLE2_NATIVE_SKIP_UNCHANGED): the clears and draws
+  // into a target that is resolved into a texture are kept, with a hash of
+  // everything they use, until the resolve. If the hash matches the one that
+  // produced the resolved image last time, nothing is recorded.
+  struct CapturedOp {
+    bool clear = false;
+    uint32_t flags = 0, argb = 0;
+    uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+    DrawDesc d;
+    std::vector<uint32_t> verts;
+  };
+  bool skip_unchanged_ = true;
+  bool capturing_ = false;
+  Image* capture_rt_ = nullptr;
+  std::vector<CapturedOp> capture_ops_;
+  uint64_t capture_hash_ = 0;
+  std::unordered_set<const Image*> deferrable_;             // targets resolved into textures
+  std::unordered_map<uint32_t, uint64_t> resolve_hash_;     // dest address -> pass hash
+  std::unordered_map<uint32_t, uint64_t> resolve_version_;  // dest address -> times written
+  uint64_t stat_held_ = 0, stat_skipped_ = 0;
+  // Target -> hash of the held-back pass whose result it holds; erased by
+  // anything else drawn into it. A pass is only skipped when the target
+  // already holds its result, so later draws into the target still match.
+  std::unordered_map<const Image*, uint64_t> rt_content_hash_;
+  bool replaying_ = false;
+  void StartCapture();
+  void FlushCapture();
+  uint64_t TextureContentKey(const TextureDesc& t);
+  // True if the held-back ops start with a clear covering (0,0,w,h), so the
+  // resolved result doesn't depend on what the target held before.
+  bool CaptureCovers(uint32_t w, uint32_t h) const;
   uint32_t vp_x_ = 0, vp_y_ = 0, vp_w_ = 1280, vp_h_ = 720;
   uint32_t front_address_ = 0;
   uint64_t frame_ = 0;
@@ -394,6 +432,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
   stats_frames_ = EnvInt("REPIGGLE2_NATIVE_STATS_FRAMES", 300);
   drawlist_frame_ = uint64_t(std::max(0, EnvInt("REPIGGLE2_NATIVE_DRAWLIST_FRAME", 0)));
+  skip_unchanged_ = EnvInt("REPIGGLE2_NATIVE_SKIP_UNCHANGED", 1) != 0;
   clear_load_ = EnvInt("REPIGGLE2_NATIVE_CLEAR_LOAD", 1) != 0;
   direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
   {
@@ -1520,6 +1559,13 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
 // Game-facing calls
 
 void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t height) {
+  if (capturing_) {
+    auto it = surface ? targets_.find(surface) : targets_.end();
+    if (it == targets_.end() || &it->second != capture_rt_ || it->second.width != width ||
+        it->second.height != height) {
+      FlushCapture();
+    }
+  }
   if (!surface || !width || !height) {
     EndRendering();
     rt_ = nullptr;
@@ -1530,6 +1576,7 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
   EndRendering();
   if (im.image && (im.width != width || im.height != height)) {
     SubmitAndWaitIdle();
+    rt_content_hash_.erase(&im);
     DestroyImage(&im);
   }
   if (!im.image) {
@@ -1547,6 +1594,80 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
   vp_x_ = vp_y_ = 0;
   vp_w_ = width;
   vp_h_ = height;
+  if (skip_unchanged_ && !capturing_ && deferrable_.count(rt_)) StartCapture();
+}
+
+void VulkanRenderer::StartCapture() {
+  capturing_ = true;
+  capture_rt_ = rt_;
+  capture_ops_.clear();
+  capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->width), sizeof(uint32_t),
+                      Fnv(reinterpret_cast<const uint8_t*>(&rt_->height), sizeof(uint32_t)));
+}
+
+void VulkanRenderer::FlushCapture() {
+  if (!capturing_) return;
+  capturing_ = false;
+  Image* const keep_rt = rt_;
+  const uint32_t x = vp_x_, y = vp_y_, w = vp_w_, h = vp_h_;
+  rt_ = capture_rt_;
+  replaying_ = true;
+  for (CapturedOp& op : capture_ops_) {
+    vp_x_ = op.vp_x;
+    vp_y_ = op.vp_y;
+    vp_w_ = op.vp_w;
+    vp_h_ = op.vp_h;
+    if (op.clear) {
+      ClearNow(op.flags, op.argb);
+    } else {
+      op.d.vertices = op.verts.data();
+      DrawNow(op.d);
+    }
+  }
+  replaying_ = false;
+  if (!capture_ops_.empty()) rt_content_hash_.erase(capture_rt_);  // Resolve may set it again
+  capture_ops_.clear();
+  rt_ = keep_rt;
+  vp_x_ = x;
+  vp_y_ = y;
+  vp_w_ = w;
+  vp_h_ = h;
+}
+
+bool VulkanRenderer::CaptureCovers(uint32_t w, uint32_t h) const {
+  if (capture_ops_.empty() || !capture_ops_.front().clear) return false;
+  const CapturedOp& c = capture_ops_.front();
+  return c.vp_x == 0 && c.vp_y == 0 && c.vp_w >= w && c.vp_h >= h;
+}
+
+// What decides a texture's contents for a held-back pass: a resolved
+// texture's version, else its identity and a sample of its data (as
+// GetTexture checks), and keeps the cached texture from looking unused.
+uint64_t VulkanRenderer::TextureContentKey(const TextureDesc& t) {
+  uint64_t h = Fnv(reinterpret_cast<const uint8_t*>(&t.address), 4);
+  h = Fnv(reinterpret_cast<const uint8_t*>(&t.format), 4, h);
+  h = Fnv(reinterpret_cast<const uint8_t*>(&t.width), 4, h);
+  h = Fnv(reinterpret_cast<const uint8_t*>(&t.height), 4, h);
+  h = Fnv(reinterpret_cast<const uint8_t*>(&t.pitch_texels), 4, h);
+  if (t.format == kFmt8888) {
+    auto it = resolve_version_.find(t.address);
+    const uint64_t v = it == resolve_version_.end() ? 0 : it->second;
+    return Fnv(reinterpret_cast<const uint8_t*>(&v), 8, h);
+  }
+  if (t.volatile_data || !t.host) {
+    return Fnv(reinterpret_cast<const uint8_t*>(&frame_), 8, h ^ 0x5bd1e995u);  // never equal
+  }
+  const size_t data_bytes =
+      t.format == kFmtDxt45
+          ? size_t((t.height + 3) / 4) * (std::max(t.pitch_texels, t.width) / 4) * 16
+          : size_t(t.height) * std::max(t.pitch_texels, t.width);
+  const size_t n = std::min<size_t>(4096, data_bytes / 2);
+  h = Fnv(t.host + data_bytes / 2, n, Fnv(t.host, n, h));
+  const uint64_t key = (uint64_t(t.address) << 32) ^ (uint64_t(t.format) << 26) ^
+                       (uint64_t(t.width) << 13) ^ t.height;
+  auto it = textures_.find(key);
+  if (it != textures_.end()) it->second.used_frame = frame_;
+  return h;
 }
 
 void VulkanRenderer::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -1558,6 +1679,23 @@ void VulkanRenderer::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 
 void VulkanRenderer::Clear(uint32_t flags, uint32_t argb) {
   if (!rt_ || !(flags & 1)) return;  // D3DCLEAR_TARGET
+  if (capturing_) {
+    CapturedOp op;
+    op.clear = true;
+    op.flags = flags;
+    op.argb = argb;
+    op.vp_x = vp_x_, op.vp_y = vp_y_, op.vp_w = vp_w_, op.vp_h = vp_h_;
+    const uint32_t key[6] = {1u, argb, vp_x_, vp_y_, vp_w_, vp_h_};
+    capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(key), sizeof(key), capture_hash_);
+    capture_ops_.push_back(std::move(op));
+    return;
+  }
+  ClearNow(flags, argb);
+}
+
+void VulkanRenderer::ClearNow(uint32_t flags, uint32_t argb) {
+  if (!rt_ || !(flags & 1)) return;
+  if (!replaying_) rt_content_hash_.erase(rt_);
   const VkRect2D area = TargetRect(vp_x_, vp_y_, vp_w_, vp_h_);
   if (!area.extent.width || !area.extent.height) return;
   if (!rendering_ && clear_load_) {
@@ -1588,6 +1726,34 @@ void VulkanRenderer::Clear(uint32_t flags, uint32_t argb) {
 
 void VulkanRenderer::Draw(const DrawDesc& d) {
   if (!rt_ || !d.vertex_count || !d.vertices) return;
+  if (capturing_) {
+    CapturedOp op;
+    op.vp_x = vp_x_, op.vp_y = vp_y_, op.vp_w = vp_w_, op.vp_h = vp_h_;
+    op.d = d;
+    const size_t dwords = size_t(d.vertex_count) * (d.stride / 4);
+    op.verts.assign(d.vertices, d.vertices + dwords);
+    op.d.vertices = nullptr;
+    uint64_t h = capture_hash_;
+    const uint32_t key[10] = {2u, vp_x_, vp_y_, vp_w_, vp_h_, uint32_t(d.ps), d.topology,
+                              d.vertex_count, d.stride, d.blend};
+    h = Fnv(reinterpret_cast<const uint8_t*>(key), sizeof(key), h);
+    h = Fnv(reinterpret_cast<const uint8_t*>(d.vs_c), sizeof(d.vs_c), h);
+    h = Fnv(reinterpret_cast<const uint8_t*>(d.ps_c), sizeof(d.ps_c), h);
+    h = Fnv(reinterpret_cast<const uint8_t*>(op.verts.data()), dwords * 4, h);
+    for (int i = 0; i < d.tex_count && i < 3; ++i) {
+      const uint64_t tk = TextureContentKey(d.tex[i]);
+      h = Fnv(reinterpret_cast<const uint8_t*>(&tk), 8, h);
+    }
+    capture_hash_ = h;
+    capture_ops_.push_back(std::move(op));
+    return;
+  }
+  DrawNow(d);
+}
+
+void VulkanRenderer::DrawNow(const DrawDesc& d) {
+  if (!rt_ || !d.vertex_count || !d.vertices) return;
+  if (!replaying_) rt_content_hash_.erase(rt_);
   if (d.topology != 4 && d.topology != 5 && d.topology != 6) {
     LogOnce("topo-" + std::to_string(d.topology), "unsupported primitive type %u", d.topology);
     return;
@@ -1702,6 +1868,39 @@ void VulkanRenderer::Draw(const DrawDesc& d) {
 void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t dest_h,
                              bool is_frame) {
   if (!rt_ || !dest_address || !dest_w || !dest_h) return;
+  if (!is_frame) deferrable_.insert(rt_);
+  bool reproducible = false;  // the result depends only on what the hash covers
+  if (capturing_) {
+    const uint32_t cw = std::min(dest_w, rt_->width), ch = std::min(dest_h, rt_->height);
+    reproducible = !is_frame && rt_ == capture_rt_ && CaptureCovers(cw, ch);
+    auto hit = resolve_hash_.find(dest_address);
+    auto img = resolved_.find(dest_address);
+    auto held = rt_content_hash_.find(rt_);
+    if (reproducible && hit != resolve_hash_.end() && hit->second == capture_hash_ &&
+        held != rt_content_hash_.end() && held->second == capture_hash_ &&
+        img != resolved_.end() && img->second.image && img->second.width == dest_w &&
+        img->second.height == dest_h) {
+      // Same pass as the one that made this image, and the target still
+      // holds its result: nothing to do.
+      ++stat_skipped_;
+      capture_ops_.clear();
+      StartCapture();
+      return;
+    }
+    ++stat_held_;
+    const uint64_t pass_hash = capture_hash_;
+    FlushCapture();
+    if (reproducible) {
+      resolve_hash_[dest_address] = pass_hash;
+      rt_content_hash_[rt_] = pass_hash;
+    } else {
+      resolve_hash_.erase(dest_address);
+    }
+    StartCapture();
+  } else {
+    resolve_hash_.erase(dest_address);
+  }
+  if (!is_frame) ++resolve_version_[dest_address];
   if (is_frame && direct_present_ && !sampled_resolves_.count(dest_address)) {
     // Nothing samples the frame: the present pass reads the target itself.
     front_address_ = dest_address;
@@ -1864,6 +2063,7 @@ void VulkanRenderer::RecordPresent(const PresentTarget& t) {
 }
 
 void VulkanRenderer::EndFrame(const PresentTarget* target) {
+  FlushCapture();
   ++frame_;
   if (frame_ % 120 == 0) {
     // After ++frame_, nothing has been drawn with the new frame number yet,
@@ -1897,6 +2097,9 @@ void VulkanRenderer::EndFrame(const PresentTarget* target) {
     Log("  passes started by a clear %.2f, frame copies %.2f, direct presents %.2f per frame",
         stat_clear_passes_ / n, stat_copies_ / n, stat_direct_ / n);
     stat_clear_passes_ = stat_copies_ = stat_direct_ = 0;
+    Log("  held-back passes %.2f, skipped as unchanged %.2f per frame", stat_held_ / n,
+        stat_skipped_ / n);
+    stat_held_ = stat_skipped_ = 0;
     if (stat_gpu_samples_) {
       Log("  GPU per frame: main-target passes %.2f, other passes %.2f, resolves %.2f, "
           "uploads %.2f, present %.2f, rest %.2f ms",
