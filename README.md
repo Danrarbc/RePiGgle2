@@ -23,6 +23,10 @@ Same as upstream on Linux for now; see the Linux notes in [docs/UPSTREAM-README.
 
 RePiGgle2 keeps its saves, achievements and shader cache in `~/.local/share/repiggle2` (or `$XDG_DATA_HOME/repiggle2`), separate from the main recomp's `peggle2` folder, so the two don't overwrite each other's progress. To carry progress over, copy the contents of `~/.local/share/peggle2` into `~/.local/share/repiggle2` while neither game is running. `--user_data_root=<path>` points it somewhere else, which is handy for input-replay tests that need a fixed starting save.
 
+## Input recording for repeatable tests
+
+`--record_input=<file>` records controller input per input poll; `--replay_input=<file>` plays it back (F6/F7 toggle these in game). RePiGgle2 also records the F1 cheat menu's actions (such as Beat Level Instantly) as `# cheat <tick> <item> <dir>` lines, so a replay repeats them. Replays are open-loop: start them from the same save and settings as the recording, or later inputs land on the wrong screen.
+
 ## Options
 
 Set as environment variables when starting the game:

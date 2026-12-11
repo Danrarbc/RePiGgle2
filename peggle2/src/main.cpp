@@ -719,7 +719,10 @@ static void ApplyTexFilterSetting(int effective_tex_idx, bool persist_toml) {
 #endif
 }
 
+static void RecordCheatEvent(int index, int dir);  // defined with the input recorder
+
 static void StepCheatItem(int index, int dir) {
+  RecordCheatEvent(index, dir);
   switch (index) {
     case 0: {
       bool cur = peggle2::cheats::g_cheat_infinite_balls.load(std::memory_order_relaxed);
@@ -2304,6 +2307,16 @@ struct ReplayEdramEvent {
   int mode = 0;
 };
 
+// RePiGgle2: cheat-menu actions (F1 > Cheats), recorded as
+// "# cheat <tick> <item> <dir>" so a replay repeats e.g. Beat Level Instantly.
+struct ReplayCheatEvent {
+  uint64_t tick = 0;
+  int index = 0;
+  int dir = 0;
+};
+static std::vector<ReplayCheatEvent> g_play_cheat_events;
+static size_t g_play_cheat_cursor = 0;
+
 static std::vector<InputSample> g_play_events;
 static size_t g_play_cursor = 0;
 static InputSample g_play_current{};
@@ -2410,6 +2423,8 @@ static void StopInputReplayLocked(const char* reason) {
   g_play_menu_click_queued = false;
   g_play_snap_events.clear();
   g_play_snap_cursor = 0;
+  g_play_cheat_events.clear();
+  g_play_cheat_cursor = 0;
   g_play_exit_tick = 0;
   g_play_prev_action_mask = 0;
   g_play_dpad_mask = 0;
@@ -2471,6 +2486,7 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   std::vector<ReplayMenuEvent> parsed_menu;
   std::vector<ReplaySnapEvent> parsed_snap;
   std::vector<ReplayEdramEvent> parsed_edram;
+  std::vector<ReplayCheatEvent> parsed_cheat;
   uint64_t parsed_exit_tick = 0;
   bool has_end_tick = false;
   uint64_t parsed_end_tick = 0;
@@ -2515,6 +2531,13 @@ static bool StartInputReplay(const std::filesystem::path& path) {
             else ee.mode = kEdramAuto;
             parsed_edram.push_back(ee);
             parsed_end_tick = (std::max)(parsed_end_tick, ee.tick + 1);
+            has_end_tick = true;
+          }
+        } else if (tag == "cheat") {
+          ReplayCheatEvent ce{};
+          if (iss >> ce.tick >> ce.index >> ce.dir) {
+            parsed_cheat.push_back(ce);
+            parsed_end_tick = (std::max)(parsed_end_tick, ce.tick + 1);
             has_end_tick = true;
           }
         } else if (tag == "exit") {
@@ -2571,6 +2594,8 @@ static bool StartInputReplay(const std::filesystem::path& path) {
                    [](const ReplaySnapEvent& a, const ReplaySnapEvent& b) { return a.tick < b.tick; });
   std::stable_sort(parsed_edram.begin(), parsed_edram.end(),
                    [](const ReplayEdramEvent& a, const ReplayEdramEvent& b) { return a.tick < b.tick; });
+  std::stable_sort(parsed_cheat.begin(), parsed_cheat.end(),
+                   [](const ReplayCheatEvent& a, const ReplayCheatEvent& b) { return a.tick < b.tick; });
   uint64_t end_tick = parsed.empty() ? 0 : (parsed.back().tick + 1);
   if (has_end_tick) {
     end_tick = (std::max)(end_tick, parsed_end_tick);
@@ -2581,6 +2606,8 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   g_play_menu_events = std::move(parsed_menu);
   g_play_snap_events = std::move(parsed_snap);
   g_play_edram_events = std::move(parsed_edram);
+  g_play_cheat_events = std::move(parsed_cheat);
+  g_play_cheat_cursor = 0;
   g_play_exit_tick = parsed_exit_tick;
   g_play_cursor = 0;
   g_play_menu_cursor = 0;
@@ -2598,8 +2625,9 @@ static bool StartInputReplay(const std::filesystem::path& path) {
   g_play_tick.store(0, std::memory_order_relaxed);
   g_play_end_tick.store(end_tick, std::memory_order_relaxed);
   g_play_active.store(true, std::memory_order_relaxed);
-  printf("[INPUT] Replay started (%zu events, %zu menu, %zu snap, %llu ticks) <- %s\n",
+  printf("[INPUT] Replay started (%zu events, %zu menu, %zu snap, %zu cheat, %llu ticks) <- %s\n",
          g_play_events.size(), g_play_menu_events.size(), g_play_snap_events.size(),
+         g_play_cheat_events.size(),
          static_cast<unsigned long long>(end_tick), g_play_path.string().c_str());
   fflush(stdout);
   return true;
@@ -2615,6 +2643,7 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
   float mx = 0.5f, my = 0.5f;
   bool mhover = false, mclick = false;
   std::vector<std::string> due_snaps;
+  std::vector<ReplayCheatEvent> due_cheats;
   int pending_edram_mode = -1;
   bool do_exit = false;
   uint64_t cur_tick = 0;
@@ -2655,6 +2684,10 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
              g_play_edram_events[g_play_edram_cursor].tick <= tick) {
         pending_edram_mode = g_play_edram_events[g_play_edram_cursor++].mode;
       }
+      while (g_play_cheat_cursor < g_play_cheat_events.size() &&
+             g_play_cheat_events[g_play_cheat_cursor].tick <= tick) {
+        due_cheats.push_back(g_play_cheat_events[g_play_cheat_cursor++]);
+      }
       if (g_play_exit_tick > 0 && tick >= g_play_exit_tick) {
         do_exit = true;
       }
@@ -2686,6 +2719,13 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
     fflush(stdout);
   }
 #endif
+
+  for (const auto& ce : due_cheats) {
+    printf("[INPUT] Replay # cheat item=%d dir=%d at tick %llu\n", ce.index, ce.dir,
+           static_cast<unsigned long long>(cur_tick));
+    fflush(stdout);
+    StepCheatItem(ce.index, ce.dir);
+  }
 
   for (const auto& spath : due_snaps) {
     RexScreenWatcherStatus st{};
@@ -2745,6 +2785,20 @@ static bool TryStepInputReplay(InputSample& out, uint64_t now_ms) {
     ForceTerminateProcess(0);
   }
   return true;
+}
+
+static void RecordCheatEvent(int index, int dir) {
+  if (index == 5) return;  // "Back" only closes the submenu
+  std::lock_guard<std::mutex> lock(g_input_rec_mutex);
+  if (!g_rec_active.load(std::memory_order_relaxed) || !g_rec_stream.is_open()) return;
+  // The cheat takes effect on the next game-rules update, so it lands with the
+  // next input tick.
+  const uint64_t tick = g_rec_tick.load(std::memory_order_relaxed);
+  g_rec_stream << "# cheat " << tick << ' ' << index << ' ' << dir << "\n";
+  g_rec_stream.flush();
+  printf("[INPUT] Recorded cheat item=%d dir=%d at tick %llu\n", index, dir,
+         static_cast<unsigned long long>(tick));
+  fflush(stdout);
 }
 
 static void RecordInputSample(const InputSample& s) {
