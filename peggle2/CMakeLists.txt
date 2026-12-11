@@ -61,7 +61,7 @@ if(REPIGGLE2_NATIVE)
     file(MAKE_DIRECTORY "${REPIGGLE2_SHADER_OUT}")
     set(REPIGGLE2_SHADER_HEADERS)
     foreach(shader sprite.vert sprite_tex.frag sprite_color.frag video.vert video.frag
-                   present.vert present.frag)
+                   present.vert present.frag dxt5_decode.comp)
         string(REPLACE "." "_" shader_id "${shader}")
         set(header "${REPIGGLE2_SHADER_OUT}/${shader_id}.h")
         add_custom_command(

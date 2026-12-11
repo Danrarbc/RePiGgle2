@@ -1,0 +1,57 @@
+#version 450
+// Decodes BC3/DXT5 blocks (as stored: little-endian, 16 bytes each, rows
+// packed tightly) into an RGBA8 storage image. One invocation per 4x4 block.
+// The integer maths matches DecodeDxt5() in native_renderer.cpp exactly, so
+// the GPU and CPU paths give identical texels.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Blocks { uvec4 blocks[]; };
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Dims {
+  uvec4 dims;  // x = blocks per row, y = block rows, z = width, w = height
+} pc;
+
+uvec3 Expand565(uint v) {
+  return uvec3(((v >> 11) & 31u) * 255u / 31u, ((v >> 5) & 63u) * 255u / 63u,
+               (v & 31u) * 255u / 31u);
+}
+
+void main() {
+  const uvec2 b = gl_GlobalInvocationID.xy;
+  if (b.x >= pc.dims.x || b.y >= pc.dims.y) return;
+  const uvec4 q = blocks[b.y * pc.dims.x + b.x];
+
+  // Alpha: bytes 0-1 endpoints, bytes 2-7 sixteen 3-bit indices.
+  const uint a0 = q.x & 0xFFu, a1 = (q.x >> 8) & 0xFFu;
+  uint a[8];
+  a[0] = a0;
+  a[1] = a1;
+  if (a0 > a1) {
+    for (uint i = 1u; i < 7u; ++i) a[i + 1u] = ((7u - i) * a0 + i * a1) / 7u;
+  } else {
+    for (uint i = 1u; i < 5u; ++i) a[i + 1u] = ((5u - i) * a0 + i * a1) / 5u;
+    a[6] = 0u;
+    a[7] = 255u;
+  }
+  const uint alo = (q.x >> 16) | ((q.y & 0xFFu) << 16);  // indices of texels 0-7
+  const uint ahi = q.y >> 8;                             // indices of texels 8-15
+
+  // Colour: bytes 8-11 two RGB565 endpoints, bytes 12-15 2-bit indices.
+  // BC3 always uses the four-colour mode.
+  uvec3 c[4];
+  c[0] = Expand565(q.z & 0xFFFFu);
+  c[1] = Expand565(q.z >> 16);
+  c[2] = (2u * c[0] + c[1]) / 3u;
+  c[3] = (c[0] + 2u * c[1]) / 3u;
+  const uint cbits = q.w;
+
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint x = b.x * 4u + (i & 3u), y = b.y * 4u + (i >> 2);
+    if (x >= pc.dims.z || y >= pc.dims.w) continue;
+    const uint ai = (i < 8u) ? ((alo >> (3u * i)) & 7u) : ((ahi >> (3u * (i - 8u))) & 7u);
+    const uvec3 col = c[(cbits >> (2u * i)) & 3u];
+    imageStore(dst, ivec2(x, y), vec4(vec3(col), float(a[ai])) / 255.0);
+  }
+}

@@ -21,6 +21,8 @@
 
 #include "native_renderer.h"
 
+#include <chrono>
+
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -45,6 +47,7 @@ namespace {
 #include "video_frag.h"
 #include "present_vert.h"
 #include "present_frag.h"
+#include "dxt5_decode_comp.h"
 
 void Log(const char* fmt, ...) {
   std::printf("[RP2-NATIVE] ");
@@ -76,6 +79,7 @@ int EnvInt(const char* name, int fallback) {
 constexpr VkDeviceSize kStagingSize = 80ull << 20;  // a 4096x4096 RGBA8 atlas fits
 constexpr VkDeviceSize kVertexSize = 32ull << 20;
 constexpr uint32_t kMaxSetsPerFrame = 8192;
+constexpr uint32_t kMaxDecodesPerFrame = 256;  // GPU DXT5 decodes between submits
 constexpr uint32_t kPushSize = 160;
 constexpr int kMaxDumps = 40;
 
@@ -242,7 +246,9 @@ class VulkanRenderer final : public Renderer {
   // Resources.
   Image* GetTexture(const TextureDesc& t);
   bool UploadTexture(const TextureDesc& t, TextureEntry& e);
-  bool StagingAlloc(VkDeviceSize size, VkDeviceSize* offset);
+  bool StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align = 16);
+  bool CreateDecodeObjects();
+  bool RecordGpuDecode(const TextureDesc& t, Image& im, VkDeviceSize off, VkDeviceSize bytes);
 
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
@@ -290,6 +296,17 @@ class VulkanRenderer final : public Renderer {
   int dump_every_ = 600;
   bool half_pixel_ = true;
   int dxt_swap_ = 0;
+
+  // GPU DXT5 decode (compute): used when DXT5 must become RGBA8 and the
+  // device can write RGBA8 storage images.
+  bool gpu_dxt_ = false;
+  VkDeviceSize storage_align_ = 256, storage_max_range_ = 0;
+  VkDescriptorPool decode_pool_ = VK_NULL_HANDLE;
+  uint32_t decodes_this_submit_ = 0;
+  VkDescriptorSetLayout set_layout_decode_ = VK_NULL_HANDLE;
+  VkPipelineLayout layout_decode_ = VK_NULL_HANDLE;
+  VkShaderModule mod_decode_ = VK_NULL_HANDLE;
+  VkPipeline pipe_decode_ = VK_NULL_HANDLE;
 };
 
 // ---------------------------------------------------------------------------
@@ -318,10 +335,15 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   }
   if (EnvInt("REPIGGLE2_NATIVE_NO_BC", 0)) bc_ = false;
   if (!CreateFrameResources() || !CreatePipelineObjects()) return false;
+  if (!bc_ && dxt_swap_ == 0 && EnvInt("REPIGGLE2_NATIVE_CPU_DXT", 0) == 0) {
+    gpu_dxt_ = CreateDecodeObjects();
+  }
   Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d)",
       external_ ? "present mode: native frames go to the window"
                 : "mirror mode: the SDK still renders the game",
-      dump_every_, half_pixel_ ? 1 : 0, bc_ ? "BC3" : "decoded to RGBA8", dxt_swap_);
+      dump_every_, half_pixel_ ? 1 : 0,
+      bc_ ? "BC3" : (gpu_dxt_ ? "decoded to RGBA8 on the GPU" : "decoded to RGBA8 on the CPU"),
+      dxt_swap_);
   return true;
 }
 
@@ -546,7 +568,9 @@ bool VulkanRenderer::CreateFrameResources() {
   dpi.pPoolSizes = &ps;
   if (vkCreateDescriptorPool(device_, &dpi, nullptr, &desc_pool_) != VK_SUCCESS) return false;
 
-  if (!CreateBuffer(kStagingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &staging_) ||
+  if (!CreateBuffer(kStagingSize,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    &staging_) ||
       !CreateBuffer(kVertexSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vertices_) ||
       !CreateBuffer(1280ull * 720 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_)) {
     Log("buffer allocation failed");
@@ -773,6 +797,8 @@ void VulkanRenderer::Submit(bool dump) {
   vkResetFences(device_, 1, &fence_);
   vkResetCommandBuffer(cmd_, 0);
   vkResetDescriptorPool(device_, desc_pool_, 0);
+  if (decode_pool_) vkResetDescriptorPool(device_, decode_pool_, 0);
+  decodes_this_submit_ = 0;
   cmd_open_ = false;
   staging_used_ = 0;
   vertices_used_ = 0;
@@ -847,9 +873,9 @@ void VulkanRenderer::EndRendering() {
   rendering_ = false;
 }
 
-bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset) {
+bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align) {
   if (size > staging_.size) return false;
-  VkDeviceSize start = (staging_used_ + 15) & ~VkDeviceSize(15);
+  VkDeviceSize start = (staging_used_ + align - 1) / align * align;
   if (start + size > staging_.size) {
     Flush();
     start = 0;
@@ -861,6 +887,93 @@ bool VulkanRenderer::StagingAlloc(VkDeviceSize size, VkDeviceSize* offset) {
 
 // ---------------------------------------------------------------------------
 // Resources
+
+bool VulkanRenderer::CreateDecodeObjects() {
+  VkFormatProperties fp;
+  vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+  if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+    Log("GPU DXT5 decode unavailable (no RGBA8 storage images); decoding on the CPU");
+    return false;
+  }
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(phys_, &props);
+  storage_align_ = std::max<VkDeviceSize>(16, props.limits.minStorageBufferOffsetAlignment);
+  storage_max_range_ = props.limits.maxStorageBufferRange;
+
+  VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxDecodesPerFrame},
+                                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxDecodesPerFrame}};
+  VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  dpi.maxSets = kMaxDecodesPerFrame;
+  dpi.poolSizeCount = 2;
+  dpi.pPoolSizes = ps;
+  if (vkCreateDescriptorPool(device_, &dpi, nullptr, &decode_pool_) != VK_SUCCESS) return false;
+
+  VkDescriptorSetLayoutBinding b[2] = {
+      {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  lci.bindingCount = 2;
+  lci.pBindings = b;
+  if (vkCreateDescriptorSetLayout(device_, &lci, nullptr, &set_layout_decode_) != VK_SUCCESS) {
+    return false;
+  }
+  VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+  VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  plci.setLayoutCount = 1;
+  plci.pSetLayouts = &set_layout_decode_;
+  plci.pushConstantRangeCount = 1;
+  plci.pPushConstantRanges = &pr;
+  if (vkCreatePipelineLayout(device_, &plci, nullptr, &layout_decode_) != VK_SUCCESS) return false;
+  mod_decode_ = Module(spv_dxt5_decode_comp, sizeof(spv_dxt5_decode_comp));
+  if (!mod_decode_) return false;
+  VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+               VK_SHADER_STAGE_COMPUTE_BIT, mod_decode_, "main", nullptr};
+  cpi.layout = layout_decode_;
+  if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe_decode_) !=
+      VK_SUCCESS) {
+    Log("GPU DXT5 decode pipeline creation failed; decoding on the CPU");
+    return false;
+  }
+  return true;
+}
+
+bool VulkanRenderer::RecordGpuDecode(const TextureDesc& t, Image& im, VkDeviceSize off,
+                                     VkDeviceSize bytes) {
+  VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  dai.descriptorPool = decode_pool_;
+  dai.descriptorSetCount = 1;
+  dai.pSetLayouts = &set_layout_decode_;
+  VkDescriptorSet ds = VK_NULL_HANDLE;
+  if (vkAllocateDescriptorSets(device_, &dai, &ds) != VK_SUCCESS) return false;
+  ++decodes_this_submit_;
+  VkDescriptorBufferInfo dbi{staging_.buffer, off, bytes};
+  VkDescriptorImageInfo dii{VK_NULL_HANDLE, im.view, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet w[2]{};
+  for (auto& x : w) {
+    x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    x.dstSet = ds;
+    x.descriptorCount = 1;
+  }
+  w[0].dstBinding = 0;
+  w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  w[0].pBufferInfo = &dbi;
+  w[1].dstBinding = 1;
+  w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  w[1].pImageInfo = &dii;
+  vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+
+  const uint32_t bw = (t.width + 3) / 4, bh = (t.height + 3) / 4;
+  const uint32_t dims[4] = {bw, bh, t.width, t.height};
+  Transition(im, VK_IMAGE_LAYOUT_GENERAL);
+  vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_decode_);
+  vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_decode_, 0, 1, &ds, 0,
+                          nullptr);
+  vkCmdPushConstants(cmd_, layout_decode_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dims), dims);
+  vkCmdDispatch(cmd_, (bw + 7) / 8, (bh + 7) / 8, 1);
+  Transition(im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  return true;
+}
 
 bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   if (!t.host || !t.width || !t.height) return false;
@@ -887,6 +1000,14 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
             "texture format %u is tiled; untiling isn't implemented, so it will look wrong",
             t.format);
   }
+  // GPU decode: the raw blocks go up (a quarter of the RGBA8 size) and a
+  // compute shader expands them, so the CPU only copies.
+  bool gpu = decode && gpu_dxt_;
+  if (gpu && VkDeviceSize(dst_row) * rows > storage_max_range_) {
+    LogOnce("decode-range", "texture %ux%u too large for one GPU decode; decoding on the CPU",
+            t.width, t.height);
+    gpu = false;
+  }
   if (e.image.image && (e.image.width != t.width || e.image.height != t.height ||
                         e.image.format != fmt)) {
     EndRendering();
@@ -894,17 +1015,18 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     BeginCmd();
     DestroyImage(&e.image);
   }
-  if (!e.image.image &&
-      !CreateImage(t.width, t.height, fmt,
-                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &e.image)) {
+  VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (decode && gpu_dxt_) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  if (!e.image.image && !CreateImage(t.width, t.height, fmt, usage, &e.image)) {
     LogOnce("teximg", "texture image creation failed");
     return false;
   }
-  const VkDeviceSize bytes =
-      decode ? VkDeviceSize(t.width) * t.height * 4 : VkDeviceSize(dst_row) * rows;
+  const VkDeviceSize bytes = (decode && !gpu) ? VkDeviceSize(t.width) * t.height * 4
+                                              : VkDeviceSize(dst_row) * rows;
   EndRendering();
+  if (gpu && decodes_this_submit_ >= kMaxDecodesPerFrame) Flush();
   VkDeviceSize off;
-  if (!StagingAlloc(bytes, &off)) {
+  if (!StagingAlloc(bytes, &off, gpu ? storage_align_ : 16)) {
     LogOnce("staging", "texture too large for staging (%llu bytes)",
             static_cast<unsigned long long>(bytes));
     return false;
@@ -913,7 +1035,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
   std::vector<uint8_t> swapped;
   const uint8_t* src = t.host;
   if (t.format == kFmtDxt45 && dxt_swap_ != 0 && decode) {
-    // Byteswap a copy before decoding.
+    // Byteswap a copy before decoding (CPU decode only: dxt_swap turns GPU decode off).
     swapped.assign(t.host, t.host + size_t(src_row) * rows);
     for (size_t i = 0; i + 3 < swapped.size(); i += (dxt_swap_ == 1 ? 2 : 4)) {
       if (dxt_swap_ == 1) std::swap(swapped[i], swapped[i + 1]);
@@ -921,7 +1043,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     }
     src = swapped.data();
   }
-  if (decode) {
+  if (decode && !gpu) {
     DecodeDxt5(src, src_row, t.width, t.height, dst, t.width * 4);
   } else {
     for (uint32_t y = 0; y < rows; ++y) {
@@ -937,6 +1059,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e) {
     }
   }
   BeginCmd();
+  if (gpu) return RecordGpuDecode(t, e.image, off, bytes);
   Transition(e.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
   VkBufferImageCopy r{};
   r.bufferOffset = off;
@@ -986,12 +1109,18 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t) {
   }
   e.object = t.object;
   if (upload) {
+    const auto t0 = std::chrono::steady_clock::now();
     if (!UploadTexture(t, e)) return &white_;
     e.content_hash = sample_hash();
     e.uploaded_frame = frame_;
     if (!t.volatile_data) {
-      LogOnce("tex-" + std::to_string(key), "texture %08X fmt=%u %ux%u pitch=%u uploaded",
-              t.address, t.format, t.width, t.height, t.pitch_texels);
+      // CPU time spent on this upload (the GPU work runs later, in the submit).
+      const double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      LogOnce("tex-" + std::to_string(key),
+              "texture %08X fmt=%u %ux%u pitch=%u uploaded (%s, %.1f ms)", t.address, t.format,
+              t.width, t.height, t.pitch_texels,
+              t.format != kFmtDxt45 || bc_ ? "raw" : (gpu_dxt_ ? "GPU decode" : "CPU decode"), ms);
     }
   }
   return &e.image;
