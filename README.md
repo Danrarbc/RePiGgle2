@@ -37,7 +37,7 @@ Set as environment variables when starting the game:
 | `REPIGGLE2_INPUT_TRACE=1` | Prints `[RP2-INPUT]` lines about controller polling, player profiles and sign-in checks. |
 | `REPIGGLE2_NATIVE_PRESENT=1` | Native-renderer builds only: the window shows the native renderer's frames, and the SDK skips its own GPU work (forces the SDK's adaptive frameskip setting on). The graphics API must be Vulkan. |
 | `REPIGGLE2_NATIVE_OFF=1` | Native-renderer builds only: don't start the native renderer at all, so only the SDK draws (for comparing the two). Without this or `REPIGGLE2_NATIVE_PRESENT=1`, the native renderer runs in mirror mode alongside the SDK on its own GPU device. |
-| `REPIGGLE2_NATIVE_DUMP_EVERY=N` | Native-renderer builds only: write the native renderer's frame as `repiggle2_native-fNNNNNN.ppm` every N frames (default 600, 0 = off, at most 40 files per run). |
+| `REPIGGLE2_NATIVE_DUMP_EVERY=N` | Native-renderer builds only: write the native renderer's frame as `repiggle2_native-fNNNNNN.ppm` every N frames (default 0 = off; at most 40 files per run). Each dump stalls the frame it is taken on, so leave it off when measuring. |
 | `REPIGGLE2_NATIVE_CPU_DXT=1` | Native-renderer builds only: decode DXT5 textures on the CPU instead of with the GPU compute shader (the default whenever DXT5 has to become RGBA8, as in present mode). For comparison and debugging. |
 | `REPIGGLE2_NATIVE_HALF_PIXEL=0` | Native-renderer builds only: turn off the half-pixel shift. |
 | `REPIGGLE2_NATIVE_NO_BC=1` | Native-renderer builds only: decode DXT5 textures on the CPU even where the GPU could use them directly (present mode always decodes). |

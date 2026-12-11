@@ -293,7 +293,7 @@ class VulkanRenderer final : public Renderer {
   uint32_t front_address_ = 0;
   uint64_t frame_ = 0;
   int dumps_written_ = 0;
-  int dump_every_ = 600;
+  int dump_every_ = 0;
   bool half_pixel_ = true;
   int dxt_swap_ = 0;
 
@@ -313,7 +313,7 @@ class VulkanRenderer final : public Renderer {
 // Setup
 
 bool VulkanRenderer::Init(const ExternalDevice* external) {
-  dump_every_ = EnvInt("REPIGGLE2_NATIVE_DUMP_EVERY", 600);
+  dump_every_ = EnvInt("REPIGGLE2_NATIVE_DUMP_EVERY", 0);  // each dump stalls a frame
   half_pixel_ = EnvInt("REPIGGLE2_NATIVE_HALF_PIXEL", 1) != 0;
   dxt_swap_ = EnvInt("REPIGGLE2_NATIVE_DXT_SWAP", 0);
   if (external) {
