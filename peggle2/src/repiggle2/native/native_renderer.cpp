@@ -302,6 +302,7 @@ class VulkanRenderer final : public Renderer {
   // Per-frame command flow.
   void BeginCmd();
   void Submit(bool dump, const std::string& shot = std::string());
+  void DumpTexture(const TextureDesc& t, const uint8_t* src, uint32_t src_row);
   void SubmitAndWaitIdle();  // before destroying something recorded work may use
   void Flush();
   void WaitSlot(int i);       // wait for slot i's submission and reset its pools
@@ -1561,6 +1562,7 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e, bool h
     }
     src = swapped.data();
   }
+  if (t.format == kFmtDxt45 && !half) DumpTexture(t, src, src_row);
   if (etc2 && !etc2_cache_->enabled()) {
     // No disk cache: transcode straight into staging. A separate buffer per
     // upload (2-16 MB) only stayed resident in the allocator afterwards.
@@ -1623,6 +1625,38 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e, bool h
   Transition(e.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   Mark(kMarkUpload);
   return true;
+}
+
+// REPIGGLE2_NATIVE_TEX_DUMP=<dir>: write each distinct DXT5 texture as it is
+// uploaded to <dir>/tex-<address>-<w>x<h>.pam (RGBA). Investigation only: each
+// write stalls the upload.
+void VulkanRenderer::DumpTexture(const TextureDesc& t, const uint8_t* src, uint32_t src_row) {
+  static const char* dir = [] {
+    const char* d = std::getenv("REPIGGLE2_NATIVE_TEX_DUMP");
+    return (d && d[0]) ? d : nullptr;
+  }();
+  if (!dir) return;
+  static std::unordered_set<uint64_t> seen;
+  static int written = 0;
+  if (written >= 2000) return;
+  const uint32_t rows = (t.height + 3) / 4;
+  uint64_t hash = 1469598103934665603ull;
+  for (uint32_t y = 0; y < rows; ++y) {
+    hash = (hash * 0x100000001B3ull) ^ HashTextureData(src + size_t(y) * src_row,
+                                                        ((t.width + 3) / 4) * 16);
+  }
+  if (!seen.insert(hash).second) return;
+  std::vector<uint8_t> rgba(size_t(t.width) * t.height * 4);
+  DecodeDxt5(src, src_row, t.width, t.height, rgba.data(), t.width * 4);
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s/tex-%08X-%ux%u.pam", dir, t.address, t.width, t.height);
+  FILE* f = std::fopen(path, "wb");
+  if (!f) return;
+  std::fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+               t.width, t.height);
+  std::fwrite(rgba.data(), 1, rgba.size(), f);
+  std::fclose(f);
+  ++written;
 }
 
 void VulkanRenderer::EvictTexture(std::unordered_map<uint64_t, TextureEntry>::iterator it,
