@@ -366,6 +366,7 @@ static std::atomic<int> g_opt_fsr_sharp{kDefaultFsrSharpIdx}; // 0.20 stops defa
 #endif
 
 static std::atomic<bool> g_menu_open{false};
+static std::atomic<rex::ui::Window*> g_cursor_window{nullptr};
 static std::atomic<bool> g_cheats_submenu_open{false};
 static std::atomic<int> g_selected_menu_item{0};
 static std::atomic<int> g_selected_cheat_item{0};
@@ -5551,6 +5552,22 @@ bool Peggle2App::OnWindowCloseRequested() {
   return true;
 }
 
+// The pointer is hidden in Controller / Keyboard Only mode: nothing uses it,
+// and under Batocera's compositor it otherwise sits in the top-left corner.
+// Called from the input poll; the change itself runs on the UI thread.
+static void UpdateCursorForInputStyle(int input_style) {
+  static int s_applied = -1;
+  const int want = (input_style == kInputControllerOnly) ? 1 : 0;
+  if (want == s_applied) return;
+  rex::ui::Window* window = g_cursor_window.load(std::memory_order_acquire);
+  if (!window) return;
+  s_applied = want;
+  window->app_context().CallInUIThread([window, want] {
+    window->SetCursorVisibility(want ? rex::ui::Window::CursorVisibility::kHidden
+                                     : rex::ui::Window::CursorVisibility::kVisible);
+  });
+}
+
 void Peggle2App::OnShutdown() {
   StopInputReplay();
   StopInputRecording();
@@ -5564,6 +5581,7 @@ void Peggle2App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
 #ifdef PEGGLE_HOST_KEY_TRACKER
   g_host_keys.Attach(window());
 #endif
+  g_cursor_window.store(window(), std::memory_order_release);
 }
 
 static std::filesystem::path ResolveGameDataFolder(const std::filesystem::path& requested) {
@@ -6835,6 +6853,9 @@ extern "C" REX_FUNC(sub_8260D410) {
         s_manual_aim_override = true;
       }
 
+      if (ctx.r3.u32 == 0) {
+        UpdateCursorForInputStyle(g_opt_input_style.load(std::memory_order_relaxed));
+      }
       if (is_game_active) {
         int input_style = g_opt_input_style.load(std::memory_order_relaxed);
         int aim_mode_now = g_opt_mouse_aim.load(std::memory_order_relaxed);
