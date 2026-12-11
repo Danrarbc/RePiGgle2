@@ -349,6 +349,11 @@ class VulkanRenderer final : public Renderer {
   std::unordered_set<uint32_t> no_half_surfaces_;
   float main_scale_ = 1.0f;  // targets 1280 or more wide
   bool half_textures_ = true;
+  // REPIGGLE2_NATIVE_TEXTURE_LOG=1: a line for every texture upload (not just
+  // the first per texture), with why it happened and how often that texture
+  // has been uploaded, to find textures uploaded again and again.
+  bool texture_log_ = false;
+  std::unordered_map<uint64_t, uint32_t> upload_counts_;
   int present_filter_ = 1;  // 0 bilinear, 1 Catmull-Rom
   // Frame presented straight from a render target (direct present), else null.
   Image* front_rt_ = nullptr;
@@ -476,6 +481,7 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
   if (EnvInt("REPIGGLE2_NATIVE_HALF_BG", 1) == 0) half_bg_min_width_ = 0;
   half_textures_ = EnvInt("REPIGGLE2_NATIVE_HALF_BG_TEXTURES", 1) != 0;
+  texture_log_ = EnvInt("REPIGGLE2_NATIVE_TEXTURE_LOG", 0) != 0;
   present_filter_ = EnvInt("REPIGGLE2_NATIVE_PRESENT_FILTER", 0);
   main_scale_ = MainScale();
   {
@@ -1446,7 +1452,16 @@ bool VulkanRenderer::UploadTexture(const TextureDesc& t, TextureEntry& e, bool h
     }
     src = swapped.data();
   }
-  if (etc2) {
+  if (etc2 && !etc2_cache_->enabled()) {
+    // No disk cache: transcode straight into staging. A separate buffer per
+    // upload (2-16 MB) only stayed resident in the allocator afterwards.
+    if (half) {
+      TranscodeDxt5ToEtc2Half(src, src_row, dst_row / 16, rows, dst, etc2_threads_);
+    } else {
+      TranscodeDxt5ToEtc2(src, src_row, dst_row / 16, rows, dst, etc2_threads_);
+    }
+    last_upload_path_ = half ? "ETC2 transcoded at half size" : "ETC2 transcoded";
+  } else if (etc2) {
     // The key covers only the texels' blocks, not pitch padding.
     uint64_t hash = 0;
     for (uint32_t y = 0; y < rows; ++y) {
@@ -1598,6 +1613,7 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t, bool half) {
   e.object = t.object;
   if (upload) {
     const auto t0 = std::chrono::steady_clock::now();
+    const bool had_image = e.image.image != VK_NULL_HANDLE;
     if (!e.image.image) {
       const uint32_t bpt = t.format == kFmtDxt45 && !bc_ && !etc2_ ? 4 : 1;
       EvictTextures(key, t.address, uint32_t(data_bytes),
@@ -1614,7 +1630,20 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t, bool half) {
     if (!uploaded) return &white_;
     e.content_hash = sample_hash();
     e.uploaded_frame = frame_;
-    if (!t.volatile_data) {
+    if (!t.volatile_data && texture_log_) {
+      const double ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      const uint32_t n = ++upload_counts_[key];
+      // Why: first time; back after eviction (the image was dropped to stay
+      // in the texture budget); or new data at the same address.
+      const char* why = had_image ? "new data at its address"
+                                  : (n == 1 ? "first use" : "evicted earlier");
+      Log("frame %llu texture %08X obj %08X fmt=%u %ux%u%s upload #%u (%s): %s, %.1f ms, %u KB "
+          "of guest data; %.0f MB of textures",
+          static_cast<unsigned long long>(frame_), t.address, t.object, t.format, t.width,
+          t.height, half ? " (half)" : "", n, why, last_upload_path_, ms, e.data_bytes >> 10,
+          double(texture_bytes_) / (1024.0 * 1024.0));
+    } else if (!t.volatile_data) {
       // CPU time spent on this upload (the GPU work runs later, in the submit).
       const double ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

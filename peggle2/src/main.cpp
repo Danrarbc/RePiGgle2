@@ -56,6 +56,9 @@
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #endif
 
 #if REX_PLATFORM_IOS
@@ -75,6 +78,24 @@
 #include "repiggle2/io_trace.h"
 #if REPIGGLE2_NATIVE
 #include "repiggle2/native/native_renderer.h"
+#endif
+
+#if defined(__GLIBC__)
+namespace {
+// glibc keeps freed memory in per-thread pools: with its defaults a block of
+// a few MB, once freed, raises the size above which blocks are mapped and
+// unmapped directly, so later blocks that size stay resident after they are
+// freed, and each new thread can start another pool. On a 2 GB Pi that held
+// about 50 MB. Fix the threshold at 256 KB and cap the pools at 4. Runs
+// before main, so before any thread starts. REPIGGLE2_MALLOC_DEFAULT=1 or a
+// GLIBC_TUNABLES setting keeps glibc's own behaviour.
+__attribute__((constructor)) void TuneMalloc() {
+  const char* keep = std::getenv("REPIGGLE2_MALLOC_DEFAULT");
+  if ((keep && keep[0] == '1') || std::getenv("GLIBC_TUNABLES")) return;
+  mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+  mallopt(M_ARENA_MAX, 4);
+}
+}  // namespace
 #endif
 #include <rex/cvar.h>
 #include <rex/system/flags.h>
