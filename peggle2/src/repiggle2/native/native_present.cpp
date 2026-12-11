@@ -13,6 +13,12 @@
 //   the command stream (so fences, interrupts and frame pacing behave as
 //   before) but skips draws, resolves and its own present. That needs the
 //   adaptive_frameskip setting on, so present mode forces it on.
+// - VdSwap itself also calls IGraphicsSystem::set_skip_gpu_draw(false) on most
+//   frames, which clears the skip state at once, before the command processor
+//   reaches the marked packet; the SDK then still drew and presented most
+//   frames (flicker, and a crash when its present raced ours). The function
+//   isn't exported, so present mode redirects its vtable slot to a version
+//   that always passes true.
 //
 // Only built with -DREPIGGLE2_NATIVE=ON; without the environment variable the
 // native renderer stays in mirror mode and nothing here changes behaviour.
@@ -42,9 +48,12 @@
 #include "native_renderer.h"
 
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 
 namespace repiggle2::native {
 namespace {
@@ -65,6 +74,48 @@ rex::system::IGraphicsSystem* VulkanGraphicsSystem() {
 rex::ui::vulkan::VulkanPresenter* SdkPresenter() {
   auto* gs = VulkanGraphicsSystem();
   return gs ? static_cast<rex::ui::vulkan::VulkanPresenter*>(gs->presenter()) : nullptr;
+}
+
+// IGraphicsSystem::set_skip_gpu_draw, redirected in present mode.
+using SetSkipFn = void (*)(rex::system::IGraphicsSystem*, bool);
+SetSkipFn g_original_set_skip = nullptr;
+
+void ForcedSetSkip(rex::system::IGraphicsSystem* self, bool skip) {
+  // Only while the native renderer is actually up; otherwise leave the SDK be.
+  g_original_set_skip(self, (PresentMode() && Renderer::Get()) ? true : skip);
+}
+
+// Replaces the set_skip_gpu_draw slot in the graphics system's vtable. The
+// slot index comes from the SDK's public interface header (Itanium ABI: a
+// pointer to a virtual member function holds 1 + the slot's byte offset), and
+// the current entry must point into the SDK's GPU library before anything is
+// written.
+bool RedirectSetSkip(rex::system::IGraphicsSystem* gs) {
+  auto pmf = &rex::system::IGraphicsSystem::set_skip_gpu_draw;
+  struct {
+    uintptr_t ptr;
+    ptrdiff_t adj;
+  } rep;
+  static_assert(sizeof(pmf) == sizeof(rep), "unexpected member function pointer size");
+  std::memcpy(&rep, &pmf, sizeof(rep));
+  if (!(rep.ptr & 1) || rep.adj != 0) return false;
+  const size_t slot = (rep.ptr - 1) / sizeof(void*);
+  void** vtable = *reinterpret_cast<void***>(gs);
+  void* current = vtable[slot];
+  if (current == reinterpret_cast<void*>(&ForcedSetSkip)) return true;
+  Dl_info info{};
+  if (!dladdr(current, &info) || !info.dli_fname || !std::strstr(info.dli_fname, "rexgpu")) {
+    return false;
+  }
+  const uintptr_t page_size = uintptr_t(sysconf(_SC_PAGESIZE));
+  const uintptr_t entry = reinterpret_cast<uintptr_t>(&vtable[slot]);
+  const uintptr_t first = entry & ~(page_size - 1);
+  const size_t length = ((entry + sizeof(void*) + page_size - 1) & ~(page_size - 1)) - first;
+  if (mprotect(reinterpret_cast<void*>(first), length, PROT_READ | PROT_WRITE) != 0) return false;
+  g_original_set_skip = reinterpret_cast<SetSkipFn>(current);
+  vtable[slot] = reinterpret_cast<void*>(&ForcedSetSkip);
+  mprotect(reinterpret_cast<void*>(first), length, PROT_READ);
+  return true;
 }
 
 }  // namespace
@@ -116,6 +167,12 @@ bool GetSdkDevice(ExternalDevice* out) {
   out->cmd_end_rendering = dev->functions().vkCmdEndRendering;
   // The SDK doesn't enable textureCompressionBC (it decodes BC itself).
   out->bc_textures = false;
+  // Without this the SDK keeps drawing and presenting (see the top of file).
+  if (!RedirectSetSkip(VulkanGraphicsSystem())) {
+    Log("present mode: couldn't redirect set_skip_gpu_draw; refusing");
+    return false;
+  }
+  Log("present mode: the SDK's draws, resolves and presents are skipped from now on");
   return out->cmd_begin_rendering && out->cmd_end_rendering;
 }
 
