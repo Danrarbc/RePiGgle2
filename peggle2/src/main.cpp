@@ -5499,13 +5499,16 @@ void Peggle2App::OnPreSetup(rex::RuntimeConfig& config) {
 #if REPIGGLE2_NATIVE
   if (repiggle2::native::NativePresents()) {
     // The SDK's 512 MB GPU copy of guest memory goes unused when the native
-    // renderer draws every frame. A locally patched librexgpu-xenos reads
-    // this and allocates a small placeholder instead; the plugin registers
-    // the setting late and takes it from the environment then.
-    setenv("REX_VULKAN_SHARED_MEMORY_PLACEHOLDER", "true", 1);
+    // renderer draws every frame. A locally patched librexgpu-xenos takes
+    // this setting and allocates a small placeholder instead. The plugin is
+    // linked in, so the setting already exists here and the GPU isn't set
+    // up yet. Set as a command-line value so it is never saved to the
+    // config file; an unpatched plugin doesn't know it and refuses it.
+    const bool placeholder = rex::cvar::SetFlagFromCommandLine(
+        "vulkan_shared_memory_placeholder", "true");
     std::fprintf(stderr,
-                 "[RP2-NATIVE] asking the GPU plugin for a placeholder shared "
-                 "memory buffer\n");
+                 "[RP2-NATIVE] placeholder shared memory buffer: %s\n",
+                 placeholder ? "requested" : "not supported by this GPU plugin");
   }
 #endif
   std::string replay_path = REXCVAR_GET(replay_input);
