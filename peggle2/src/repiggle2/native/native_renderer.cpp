@@ -1294,6 +1294,12 @@ bool PresentMode() {
 
 Renderer* Renderer::Get() {
   static Renderer* instance = [] () -> Renderer* {
+    // REPIGGLE2_NATIVE_OFF=1: no native renderer at all (the hooks pass
+    // straight through), for comparing against the SDK GPU path alone.
+    if (EnvInt("REPIGGLE2_NATIVE_OFF", 0) != 0) {
+      Log("native renderer off (REPIGGLE2_NATIVE_OFF=1): SDK GPU path only");
+      return nullptr;
+    }
     ExternalDevice ext;
     const bool external = PresentMode();
     if (external && !GetSdkDevice(&ext)) {
