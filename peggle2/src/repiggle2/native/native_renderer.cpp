@@ -127,10 +127,11 @@ struct Image {
   VkFormat format = VK_FORMAT_UNDEFINED;
   uint32_t width = 0, height = 0;
   VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-  // Render targets: the size the game asked for, and the downscale shift
-  // (1: drawn at half width and height, see REPIGGLE2_NATIVE_HALF_BG).
+  // Render targets: the size the game asked for, and the scale it's drawn
+  // at (0.5: background targets, REPIGGLE2_NATIVE_HALF_BG; above 1: the
+  // main frame target, REPIGGLE2_NATIVE_MAIN_SCALE).
   uint32_t guest_w = 0, guest_h = 0;
-  uint32_t shift = 0;
+  float scale = 1.0f;
   uint32_t surface = 0;
 };
 
@@ -249,7 +250,10 @@ class VulkanRenderer final : public Renderer {
   Image* GetTexture(const TextureDesc& t, bool half = false);
   bool UploadTexture(const TextureDesc& t, TextureEntry& e, bool half);
   // Guest pixels -> the current target's pixels.
-  uint32_t Px(uint32_t v) const { return rt_ ? v >> rt_->shift : v; }
+  uint32_t Px(uint32_t v) const {
+    return rt_ && rt_->scale != 1.0f ? uint32_t(std::lround(double(v) * rt_->scale)) : v;
+  }
+  float TargetScale(uint32_t surface, uint32_t width) const;
   bool Etc2Supported();
   bool StagingAlloc(VkDeviceSize size, VkDeviceSize* offset, VkDeviceSize align = 16);
   bool CreateDecodeObjects();
@@ -334,7 +338,9 @@ class VulkanRenderer final : public Renderer {
   // Render-to-texture targets at least this wide are drawn at half
   // resolution (0: off). Their large DXT textures are sampled at half size.
   uint32_t half_bg_min_width_ = 640;
-  std::unordered_set<uint32_t> half_surfaces_;
+  // Targets found to hold the visible frame: never drawn at half resolution.
+  std::unordered_set<uint32_t> no_half_surfaces_;
+  float main_scale_ = 1.0f;  // targets 1280 or more wide
   bool half_textures_ = true;
   int present_filter_ = 1;  // 0 bilinear, 1 Catmull-Rom
   // Frame presented straight from a render target (direct present), else null.
@@ -463,7 +469,11 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
   direct_present_ = EnvInt("REPIGGLE2_NATIVE_DIRECT_PRESENT", 1) != 0;
   if (EnvInt("REPIGGLE2_NATIVE_HALF_BG", 1) == 0) half_bg_min_width_ = 0;
   half_textures_ = EnvInt("REPIGGLE2_NATIVE_HALF_BG_TEXTURES", 1) != 0;
-  present_filter_ = EnvInt("REPIGGLE2_NATIVE_PRESENT_FILTER", 1);
+  present_filter_ = EnvInt("REPIGGLE2_NATIVE_PRESENT_FILTER", 0);
+  if (const char* e = std::getenv("REPIGGLE2_NATIVE_MAIN_SCALE")) {
+    const double v = std::strtod(e, nullptr);
+    if (v >= 1.0 && v <= 2.0) main_scale_ = float(v);
+  }
   {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys_, &props);
@@ -500,13 +510,13 @@ bool VulkanRenderer::Init(const ExternalDevice* external) {
                     : gpu_dxt_ ? "decoded to RGBA8 on the GPU"
                                : "decoded to RGBA8 on the CPU";
   Log("ready (%s; dump_every=%d half_pixel=%d dxt=%s dxt_swap=%d texture_budget=%llu MB; "
-      "half-resolution backgrounds %s%s, output filter %s)",
+      "half-resolution backgrounds %s%s, main pass at %.2fx, output filter %s)",
       external_ ? "present mode: native frames go to the window"
                 : "mirror mode: the SDK still renders the game",
       dump_every_, half_pixel_ ? 1 : 0, dxt.c_str(), dxt_swap_,
       static_cast<unsigned long long>(texture_budget_ >> 20), half_bg_min_width_ ? "on" : "off",
       half_bg_min_width_ && half_textures_ && etc2_ ? " with half-size textures" : "",
-      present_filter_ == 1 ? "Catmull-Rom" : "bilinear");
+      double(main_scale_), present_filter_ == 1 ? "Catmull-Rom" : "bilinear");
   return true;
 }
 
@@ -1181,7 +1191,9 @@ void VulkanRenderer::Transition(Image& im, VkImageLayout layout) {
 }
 
 VkRect2D VulkanRenderer::TargetRect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) const {
-  x = Px(x), y = Px(y), w = Px(w), h = Px(h);
+  // Scale both edges, so neighbouring rectangles still meet.
+  const uint32_t x1 = Px(x + w), y1 = Px(y + h);
+  x = Px(x), y = Px(y), w = x1 - x, h = y1 - y;
   const uint32_t cx = std::min(x, rt_->width), cy = std::min(y, rt_->height);
   return {{int32_t(cx), int32_t(cy)}, {std::min(w, rt_->width - cx), std::min(h, rt_->height - cy)}};
 }
@@ -1610,6 +1622,18 @@ Image* VulkanRenderer::GetTexture(const TextureDesc& t, bool half) {
 // ---------------------------------------------------------------------------
 // Game-facing calls
 
+// Targets 1280 or more wide hold the frame: drawn at the main scale. Those
+// from half_bg_min_width_ up to that are the game's render-to-texture
+// backgrounds (896x736 in levels): drawn at half resolution, unless one has
+// turned out to hold the frame.
+float VulkanRenderer::TargetScale(uint32_t surface, uint32_t width) const {
+  if (width >= 1280) return main_scale_;
+  if (half_bg_min_width_ && width >= half_bg_min_width_ && !no_half_surfaces_.count(surface)) {
+    return 0.5f;
+  }
+  return 1.0f;
+}
+
 void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t height) {
   if (capturing_) {
     auto it = surface ? targets_.find(surface) : targets_.end();
@@ -1624,16 +1648,18 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
     return;
   }
   Image& im = targets_[surface];
-  const uint32_t shift = half_surfaces_.count(surface) ? 1 : 0;
-  if (rt_ == &im && im.guest_w == width && im.guest_h == height && im.shift == shift) return;
+  const float scale = TargetScale(surface, width);
+  if (rt_ == &im && im.guest_w == width && im.guest_h == height && im.scale == scale) return;
   EndRendering();
-  if (im.image && (im.guest_w != width || im.guest_h != height || im.shift != shift)) {
+  if (im.image && (im.guest_w != width || im.guest_h != height || im.scale != scale)) {
     SubmitAndWaitIdle();
     rt_content_hash_.erase(&im);
     DestroyImage(&im);
   }
   if (!im.image) {
-    if (!CreateImage(std::max(width >> shift, 1u), std::max(height >> shift, 1u),
+    const uint32_t w = std::max(uint32_t(std::lround(double(width) * scale)), 1u),
+                   h = std::max(uint32_t(std::lround(double(height) * scale)), 1u);
+    if (!CreateImage(w, h,
                      VK_FORMAT_R8G8B8A8_UNORM,
                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1642,12 +1668,14 @@ void VulkanRenderer::SetRenderTarget(uint32_t surface, uint32_t width, uint32_t 
       rt_ = nullptr;
       return;
     }
-    LogOnce("rt-" + std::to_string(surface) + "-" + std::to_string(shift),
+    LogOnce("rt-" + std::to_string(surface) + "-" + std::to_string(w),
             "render target %08X %ux%u%s", surface, width, height,
-            shift ? ", drawn at half resolution" : "");
+            scale == 1.0f ? ""
+                          : (std::string(", drawn at ") + std::to_string(w) + "x" +
+                             std::to_string(h)).c_str());
     im.guest_w = width;
     im.guest_h = height;
-    im.shift = shift;
+    im.scale = scale;
     im.surface = surface;
   }
   rt_ = &im;
@@ -1663,7 +1691,7 @@ void VulkanRenderer::StartCapture() {
   capture_ops_.clear();
   capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->width), sizeof(uint32_t),
                       Fnv(reinterpret_cast<const uint8_t*>(&rt_->height), sizeof(uint32_t)));
-  capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->shift), sizeof(uint32_t), capture_hash_);
+  capture_hash_ = Fnv(reinterpret_cast<const uint8_t*>(&rt_->scale), sizeof(float), capture_hash_);
 }
 
 void VulkanRenderer::FlushCapture() {
@@ -1891,7 +1919,7 @@ void VulkanRenderer::DrawNow(const DrawDesc& d) {
   Image* tex[3] = {&white_, &white_, &white_};
   const int ntex = d.ps == PixelShader::kVideo ? 3 : 1;
   for (int i = 0; i < ntex && i < d.tex_count; ++i) {
-    tex[i] = GetTexture(d.tex[i], rt_->shift != 0 && half_textures_);
+    tex[i] = GetTexture(d.tex[i], rt_->scale < 1.0f && half_textures_);
   }
 
   // Make room in this frame's vertex ring. A flush resets the ring and the
@@ -1966,7 +1994,7 @@ void VulkanRenderer::DrawNow(const DrawDesc& d) {
 
   // D3D's y axis points up in NDC and Vulkan's down: flip with a negative
   // viewport height.
-  const float sc_f = 1.0f / float(1u << rt_->shift);
+  const float sc_f = rt_->scale;
   VkViewport vp{float(vp_x_) * sc_f, float(vp_y_ + vp_h_) * sc_f, float(vp_w_) * sc_f,
                 -float(vp_h_) * sc_f, 0.0f, 1.0f};
   vkCmdSetViewport(cmd_, 0, 1, &vp);
@@ -1992,15 +2020,14 @@ void VulkanRenderer::Resolve(uint32_t dest_address, uint32_t dest_w, uint32_t de
                              bool is_frame) {
   if (!rt_ || !dest_address || !dest_w || !dest_h) return;
   if (!is_frame) deferrable_.insert(rt_);
-  if (!is_frame && half_bg_min_width_ && rt_->guest_w >= half_bg_min_width_ && !rt_->shift &&
-      half_surfaces_.insert(rt_->surface).second) {
-    // Drawn at half resolution from the next time the game selects it.
-    Log("render target %08X %ux%u is resolved into a texture: drawing it at half resolution",
+  if (is_frame && rt_->scale < 1.0f && no_half_surfaces_.insert(rt_->surface).second) {
+    // Not a background after all: full resolution from the next time the
+    // game selects it.
+    Log("render target %08X %ux%u holds the frame: drawing it at full resolution from now on",
         rt_->surface, rt_->guest_w, rt_->guest_h);
   }
   // The resolved image's size: in target pixels.
-  const uint32_t img_w = std::max(dest_w >> rt_->shift, 1u),
-                 img_h = std::max(dest_h >> rt_->shift, 1u);
+  const uint32_t img_w = std::max(Px(dest_w), 1u), img_h = std::max(Px(dest_h), 1u);
   bool reproducible = false;  // the result depends only on what the hash covers
   if (capturing_) {
     const uint32_t cw = std::min(dest_w, rt_->guest_w), ch = std::min(dest_h, rt_->guest_h);
