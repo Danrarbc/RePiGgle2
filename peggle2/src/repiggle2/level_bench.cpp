@@ -68,6 +68,14 @@ std::atomic<int> g_pad_polls{0};
 uint32_t g_screen = 0;        // gameplay screen the last load was asked of
 uint32_t g_state_offset = 0;  // its state word (0: none), logged while waiting
 uint64_t g_last_state_log_ms = 0;
+bool g_sweep = false;         // REPIGGLE2_BENCH_SWEEP=1: aim each shot at the next angle
+std::atomic<bool> g_aim_on{false};
+std::atomic<float> g_aim{0.0f};
+int g_shot = 0;               // shots fired in the current level
+bool g_fire_pending = false;  // aim set, fire once it has settled
+int g_pegs_start = -1;        // unhit pegs when measuring began
+// Radians from straight down; 4 shots fit a 15 s window.
+constexpr float kSweep[] = {-0.6f, 0.6f, -0.2f, 0.2f, -1.0f, 1.0f};
 bool g_bg_pending = false;    // the next background setup gets the benchmark's entry
 uint64_t g_bg_begin_ms = 0;
 double g_bg_ms = 0;
@@ -226,8 +234,10 @@ bool Enabled() {
     if (const char* s = std::getenv("REPIGGLE2_BENCH_COUNT")) g_count = size_t(std::max(1, atoi(s)));
     if (const char* s = std::getenv("REPIGGLE2_BENCH_FILTER")) g_filter = s;
     if (const char* s = std::getenv("REPIGGLE2_BENCH_SHOTS")) g_shot_dir = s;
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_SWEEP")) g_sweep = s[0] == '1';
     if (!g_shot_dir.empty()) ::mkdir(g_shot_dir.c_str(), 0755);
-    std::fprintf(stderr, "[RP2-BENCH] on: %d s per level, start %zu\n", g_seconds, g_next);
+    std::fprintf(stderr, "[RP2-BENCH] on: %d s per level, start %zu, aim %s\n", g_seconds, g_next,
+                 g_sweep ? "swept per shot" : "where the cannon is");
     return true;
   }();
   return on;
@@ -237,6 +247,12 @@ uint16_t PadButtons() {
   if (g_pad_polls.load() <= 0) return 0;
   g_pad_polls.fetch_sub(1);
   return g_pad.load();
+}
+
+bool AimAngle(float* radians) {
+  if (!g_aim_on.load()) return false;
+  *radians = g_aim.load();
+  return true;
 }
 
 bool WantsReplayStopped() { return g_stop_replay.load(); }
@@ -385,6 +401,9 @@ void Tick(uint64_t now) {
           Enter(Stage::kMeasure, now);
           g_last_fire_ms = now;
           g_shot_taken = false;
+          g_shot = 0;
+          g_fire_pending = false;
+          g_pegs_start = snap.valid ? snap.unhit_pegs : -1;
         } else {
           std::fprintf(stderr, "[RP2-BENCH] the replay's level is ready: starting the run\n");
           Enter(Stage::kRequest, now);
@@ -404,14 +423,34 @@ void Tick(uint64_t now) {
         Shot(num + g_levels[g_current].file);
       }
       if (in_stage >= uint64_t(g_seconds) * 1000) {
-        std::fprintf(stderr, "[RP2-BENCH] level %d: measure end\n", g_current);
+        g_aim_on.store(false);
+        const int hit = (g_pegs_start >= 0 && snap.valid) ? g_pegs_start - snap.unhit_pegs : -1;
+        std::fprintf(stderr, "[RP2-BENCH] level %d: measure end (%d shots, %d of %d pegs hit)\n",
+                     g_current, g_shot, hit, snap.valid ? snap.total_pegs : -1);
+        if (g_current >= 0 && !g_summary.empty()) {
+          char tail[64];
+          std::snprintf(tail, sizeof tail, ", %d shots, %d pegs hit", g_shot, hit);
+          g_summary.back() += tail;
+        }
         if (g_next >= g_end) {
           Finish(0, "all levels done");
           break;
         }
         Enter(Stage::kRequest, now);
-      } else if (aiming && now - g_last_fire_ms > 4000) {
-        Press(kBtnA, 4);  // fire
+      } else if (g_fire_pending && now - g_last_fire_ms >= 500) {
+        Press(kBtnA, 4);  // fire once the aim has settled
+        g_fire_pending = false;
+        g_last_fire_ms = now;
+        ++g_shot;
+      } else if (aiming && !g_fire_pending && now - g_last_fire_ms > 4000) {
+        if (g_sweep) {
+          g_aim.store(kSweep[g_shot % int(sizeof kSweep / sizeof kSweep[0])]);
+          g_aim_on.store(true);
+          g_fire_pending = true;  // fires 500 ms from now
+        } else {
+          Press(kBtnA, 4);
+          ++g_shot;
+        }
         g_last_fire_ms = now;
       }
       break;

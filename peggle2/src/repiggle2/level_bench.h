@@ -10,6 +10,8 @@
 //   REPIGGLE2_BENCH_START   first level index (default 0)
 //   REPIGGLE2_BENCH_COUNT   levels to run (default all)
 //   REPIGGLE2_BENCH_FILTER  only level files containing this text
+//   REPIGGLE2_BENCH_SWEEP   1: aim each shot at the next of a fixed list of
+//                           angles (default: fire where the cannon points)
 //   REPIGGLE2_BENCH_SHOTS   folder for one screenshot per level, taken 5 s in
 //                           (default bench-shots; empty: no screenshots)
 #pragma once
@@ -25,6 +27,11 @@ bool Enabled();
 void Tick(uint64_t now_ms);
 // Buttons to add this poll (XInput masks).
 uint16_t PadButtons();
+// While true, hold the cannon at this angle (radians, as the direct-aim
+// lock takes it). REPIGGLE2_BENCH_SWEEP=1 aims each shot at the next of a
+// fixed list of angles, so levels with nothing under the launcher still get
+// hits.
+bool AimAngle(float* radians);
 // The replay should stop: the benchmark drives input from here on.
 bool WantsReplayStopped();
 // All levels done (or the run failed): exit with this code.

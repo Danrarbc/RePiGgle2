@@ -7351,6 +7351,10 @@ extern "C" REX_FUNC(sub_8260D410) {
       }
 
       g_mouse_direct_active.store(direct_cursor_ok, std::memory_order_relaxed);
+      if (float bench_aim = 0.0f; ctx.r3.u32 == 0 && repiggle2::bench::AimAngle(&bench_aim)) {
+        g_mouse_target_angle.store(bench_aim, std::memory_order_relaxed);
+        g_mouse_direct_active.store(true, std::memory_order_relaxed);
+      }
       combined_buttons = existing_buttons | mouse_buttons;
       if (ctx.r3.u32 == 0) {
         uint16_t test_btn = 0;
