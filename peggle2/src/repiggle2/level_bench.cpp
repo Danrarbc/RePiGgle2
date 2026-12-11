@@ -1,0 +1,324 @@
+// RePiGgle2: per-level benchmark (see level_bench.h).
+//
+// The game keeps every level it knows as an entry (built from
+// levels\levels.json at startup); entries hold their .lvl file name in an
+// MSVC std::string at +40. GameRules::LoadLevel (sub_821CA298) loads the
+// entry at GameRules+988. The benchmark finds all entries once a level has
+// loaded normally, then restarts the level from the pause menu and swaps the
+// next entry in as the reload starts.
+
+#include "level_bench.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "../cheats.h"
+#include "../rex_engine_monitor.h"
+
+namespace repiggle2::bench {
+namespace {
+
+constexpr uint16_t kBtnUp = 0x0001, kBtnDown = 0x0002, kBtnStart = 0x0010, kBtnA = 0x1000;
+constexpr uint32_t kLevelOffset = 988;  // GameRules: level entry
+constexpr uint32_t kNameOffset = 40;    // level entry: file name (std::string)
+
+enum class Stage {
+  kWaitFirstLoad,  // the replay is still driving
+  kSettle,         // a level is loading: wait for aiming
+  kMeasure,        // play for the measured window
+  kPause,          // pressed Start: wait for the pause menu
+  kRestartSelect,  // on the pause menu: down to Restart, A
+  kAwaitReload,    // restart chosen: wait for the loader
+  kDone,
+};
+
+struct Level {
+  uint32_t entry;
+  std::string file;
+};
+
+std::mutex g_mutex;
+Stage g_stage = Stage::kWaitFirstLoad;
+uint64_t g_stage_ms = 0;
+std::vector<Level> g_levels;
+size_t g_next = 0;          // index of the level the next reload should load
+int g_current = -1;         // level being measured (-1: the replay's own)
+uint64_t g_restart_ms = 0;  // when Restart was chosen
+uint64_t g_last_fire_ms = 0;
+int g_attempt = 0;
+std::atomic<uint16_t> g_pad{0};
+std::atomic<int> g_pad_polls{0};
+std::atomic<bool> g_stop_replay{false};
+std::atomic<int> g_exit_code{-1};
+std::atomic<bool> g_load_seen{false};
+uint64_t g_load_begin_ms = 0;
+double g_load_ms = 0;
+uint8_t* g_base = nullptr;
+int g_seconds = 15;
+size_t g_count = ~size_t(0);
+size_t g_end = 0;  // one past the last level index to run
+std::string g_filter;
+std::vector<std::string> g_summary;
+
+uint64_t NowMs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+uint32_t Load32(uint8_t* base, uint32_t a) {
+  uint32_t v;
+  std::memcpy(&v, base + a, 4);
+  return __builtin_bswap32(v);
+}
+void Store32(uint8_t* base, uint32_t a, uint32_t v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(base + a, &v, 4);
+}
+
+bool ReadName(uint8_t* base, uint32_t s, std::string* out) {
+  const uint32_t size = Load32(base, s + 16), cap = Load32(base, s + 20);
+  if (size < 5 || size > 120 || cap < size || cap > 4096) return false;
+  const uint32_t p = cap >= 16 ? Load32(base, s) : s;
+  if (p < 0x30000000u || p >= 0x80000000u) return false;
+  const char* c = reinterpret_cast<const char*>(base + p);
+  for (uint32_t i = 0; i < size; ++i) {
+    if (c[i] < 32 || c[i] > 126) return false;
+  }
+  out->assign(c, size);
+  return out->size() > 4 && out->compare(out->size() - 4, 4, ".lvl") == 0;
+}
+
+// Every object like the known entry: the same first word (its vtable or
+// type) and a ".lvl" name at +40. Guest heap only.
+void FindLevels(uint8_t* base, uint32_t known) {
+  const uint32_t tag = Load32(base, known);
+  std::fprintf(stderr, "[RP2-BENCH] known entry %08X, first words:", known);
+  for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %08X", Load32(base, known + 4 * i));
+  std::fprintf(stderr, "\n");
+  std::vector<Level> found;
+  for (uint32_t a = 0x40000000u; a < 0x50000000u; a += 4) {
+    if (Load32(base, a) != tag) continue;
+    std::string name;
+    if (!ReadName(base, a + kNameOffset, &name)) continue;
+    found.push_back({a, name});
+  }
+  for (const Level& l : found) {
+    if (!g_filter.empty() && l.file.find(g_filter) == std::string::npos) continue;
+    g_levels.push_back(l);
+  }
+  g_end = std::min(g_levels.size(), g_count > g_levels.size() ? g_levels.size() : g_next + g_count);
+  std::fprintf(stderr, "[RP2-BENCH] %zu level entries found (%zu after the filter), running %zu-%zu:\n",
+               found.size(), g_levels.size(), g_next, g_end ? g_end - 1 : 0);
+  for (size_t i = 0; i < g_levels.size(); ++i) {
+    std::fprintf(stderr, "[RP2-BENCH]   %zu: %08X %s\n", i, g_levels[i].entry, g_levels[i].file.c_str());
+  }
+}
+
+void Press(uint16_t buttons, int polls = 6) {
+  g_pad.store(buttons);
+  g_pad_polls.store(polls);
+}
+
+void Enter(Stage s, uint64_t now) {
+  g_stage = s;
+  g_stage_ms = now;
+}
+
+void Finish(int code, const char* why) {
+  std::fprintf(stderr, "[RP2-BENCH] finished: %s\n", why);
+  for (const std::string& line : g_summary) std::fprintf(stderr, "[RP2-BENCH] summary %s\n", line.c_str());
+  std::fflush(stderr);
+  g_stage = Stage::kDone;
+  g_exit_code.store(code);
+}
+
+}  // namespace
+
+bool Enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("REPIGGLE2_BENCH");
+    if (!(e && e[0] == '1')) return false;
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_SECONDS")) g_seconds = std::max(3, atoi(s));
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_START")) g_next = size_t(std::max(0, atoi(s)));
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_COUNT")) g_count = size_t(std::max(1, atoi(s)));
+    if (const char* s = std::getenv("REPIGGLE2_BENCH_FILTER")) g_filter = s;
+    std::fprintf(stderr, "[RP2-BENCH] on: %d s per level, start %zu\n", g_seconds, g_next);
+    return true;
+  }();
+  return on;
+}
+
+uint16_t PadButtons() {
+  if (g_pad_polls.load() <= 0) return 0;
+  g_pad_polls.fetch_sub(1);
+  return g_pad.load();
+}
+
+bool WantsReplayStopped() { return g_stop_replay.load(); }
+
+bool Finished(int* exit_code) {
+  const int c = g_exit_code.load();
+  if (c < 0) return false;
+  *exit_code = c;
+  return true;
+}
+
+void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base) {
+  if (!Enabled()) return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_base = base;
+  const uint32_t entry = Load32(base, game_rules + kLevelOffset);
+  if (g_stage == Stage::kWaitFirstLoad && g_levels.empty()) {
+    FindLevels(base, entry);
+    g_stop_replay.store(true);
+    std::fprintf(stderr, "[RP2-BENCH] the replay's level loads; taking over input after it\n");
+  } else if (g_stage == Stage::kAwaitReload && g_next < g_end) {
+    const Level& l = g_levels[g_next];
+    Store32(base, game_rules + kLevelOffset, l.entry);
+    g_current = int(g_next);
+    ++g_next;
+    std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: loading (swapped in for %08X)\n", g_current,
+                 g_levels.size(), l.file.c_str(), entry);
+  } else {
+    std::fprintf(stderr, "[RP2-BENCH] level load at stage %d, entry %08X (not swapped)\n",
+                 int(g_stage), entry);
+  }
+  g_load_begin_ms = NowMs();
+  std::fflush(stderr);
+}
+
+void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result) {
+  (void)game_rules;
+  (void)base;
+  if (!Enabled()) return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_load_ms = double(NowMs() - g_load_begin_ms);
+  std::fprintf(stderr, "[RP2-BENCH] level file loaded in %.0f ms (result %u)\n", g_load_ms, result);
+  g_load_seen.store(true);
+}
+
+void Tick(uint64_t now) {
+  if (!Enabled()) return;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_stage == Stage::kDone) return;
+  const uint64_t in_stage = now - g_stage_ms;
+  const auto snap = peggle2::cheats::CaptureLiveSnapshot();
+  const RexScreenId screen = rex_monitor::GetCurrentScreenId();
+  const bool aiming = snap.valid && snap.in_gameplay && snap.game_state == 1;
+
+  switch (g_stage) {
+    case Stage::kWaitFirstLoad:
+      if (g_load_seen.exchange(false)) {
+        peggle2::cheats::g_cheat_infinite_balls.store(true);
+        if (g_next >= g_end) {
+          Finish(1, "no level entries to run");
+          break;
+        }
+        Enter(Stage::kSettle, now);
+      }
+      break;
+
+    case Stage::kSettle:
+      if (aiming && in_stage > 1000) {
+        const uint64_t ready_ms = g_restart_ms ? now - g_restart_ms : 0;
+        if (g_current >= 0) {
+          std::fprintf(stderr,
+                       "[RP2-BENCH] level %d %s: ready to aim %llu ms after Restart (file load "
+                       "%.0f ms); measuring %d s\n",
+                       g_current, g_levels[g_current].file.c_str(),
+                       static_cast<unsigned long long>(ready_ms), g_load_ms, g_seconds);
+          char line[200];
+          std::snprintf(line, sizeof line, "%d %s ready %llu ms, file %.0f ms", g_current,
+                        g_levels[g_current].file.c_str(), static_cast<unsigned long long>(ready_ms),
+                        g_load_ms);
+          g_summary.push_back(line);
+          Enter(Stage::kMeasure, now);
+          g_last_fire_ms = now;
+        } else {
+          std::fprintf(stderr, "[RP2-BENCH] the replay's level is ready: starting the run\n");
+          Enter(Stage::kPause, now);
+          Press(kBtnStart);
+        }
+      } else if (in_stage > 60000) {
+        Finish(2, "a level never became ready to aim");
+      }
+      break;
+
+    case Stage::kMeasure:
+      if (in_stage >= uint64_t(g_seconds) * 1000) {
+        std::fprintf(stderr, "[RP2-BENCH] level %d: measure end\n", g_current);
+        if (g_next >= g_end) {
+          Finish(0, "all levels done");
+          break;
+        }
+        g_attempt = 0;
+        Enter(Stage::kPause, now);
+        Press(kBtnStart);
+      } else if (aiming && now - g_last_fire_ms > 4000) {
+        Press(kBtnA, 4);  // fire
+        g_last_fire_ms = now;
+      }
+      break;
+
+    case Stage::kPause:
+      if (screen == SCREEN_PAUSE_MENU && in_stage > 500) {
+        Enter(Stage::kRestartSelect, now);
+        Press(kBtnDown, 4);
+      } else if (in_stage > 4000) {
+        if (++g_attempt > 3) {
+          Finish(3, "the pause menu never opened");
+          break;
+        }
+        std::fprintf(stderr, "[RP2-BENCH] no pause menu yet (screen %d): Start again\n", int(screen));
+        Enter(Stage::kPause, now);
+        Press(kBtnStart);
+      }
+      break;
+
+    case Stage::kRestartSelect:
+      if (in_stage > 600) {
+        std::fprintf(stderr, "[RP2-BENCH] choosing Restart (screen %d)\n", int(screen));
+        Press(kBtnA, 4);
+        g_restart_ms = now;
+        g_load_seen.store(false);
+        Enter(Stage::kAwaitReload, now);
+      }
+      break;
+
+    case Stage::kAwaitReload:
+      if (g_load_seen.exchange(false)) {
+        Enter(Stage::kSettle, now);
+      } else if (screen == SCREEN_MODAL_OK_POPUP && in_stage > 800 && in_stage < 1500) {
+        // A confirmation: take the highlighted answer first; if that was No,
+        // the pause menu returns and the next tries move up to Yes.
+        std::fprintf(stderr, "[RP2-BENCH] confirmation dialog: A\n");
+        Press(kBtnA, 4);
+        g_stage_ms = now - 1500;
+      } else if (in_stage > 20000) {
+        Finish(4, "Restart did not reload the level (no call to the level loader)");
+      } else if (screen == SCREEN_PAUSE_MENU && in_stage > 2500) {
+        // Still paused: the menu may not have been on Restart.
+        std::fprintf(stderr, "[RP2-BENCH] still on the pause menu after Restart: trying Up\n");
+        if (++g_attempt > 3) {
+          Finish(5, "couldn't choose Restart");
+          break;
+        }
+        Enter(Stage::kRestartSelect, now);
+        Press(kBtnUp, 4);
+      }
+      break;
+
+    case Stage::kDone:
+      break;
+  }
+}
+
+}  // namespace repiggle2::bench

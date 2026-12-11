@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "generated/default/peggle2_init.h"
+#include "level_bench.h"
 
 DECLARE_REX_FUNC(sub_821AFF98);  // load level file of a level entry
 DECLARE_REX_FUNC(sub_821CA298);  // caller of sub_821AFF98
@@ -111,7 +112,19 @@ TRACE_HOOK(sub_821AFF98, "LoadLevelFile(sub_821AFF98)", {
   ReadString(base, ctx.r3.u32 + 40, file, sizeof file);
   std::snprintf(extra, sizeof extra, "file=%s", file);
 })
-TRACE_HOOK(sub_821CA298, "sub_821CA298", {})
+// GameRules::LoadLevel (this = GameRules; loads the entry at +988). The
+// benchmark may swap the entry in first.
+extern "C" REX_FUNC(sub_821CA298) {
+  REX_FUNC_PROLOGUE();
+  const uint32_t game_rules = ctx.r3.u32;
+  repiggle2::bench::OnLevelLoadBegin(game_rules, base);
+  if (Enabled()) LogCall("GameRules::LoadLevel(sub_821CA298)", ctx, base);
+  g_depth.fetch_add(1);
+  __imp__sub_821CA298(ctx, base);
+  g_depth.fetch_sub(1);
+  if (Enabled()) std::fprintf(stderr, "[RP2-LEVEL] GameRules::LoadLevel -> %08X\n", ctx.r3.u32);
+  repiggle2::bench::OnLevelLoadEnd(game_rules, base, ctx.r3.u32);
+}
 TRACE_HOOK(sub_8224A550, "sub_8224A550", {})
 TRACE_HOOK(sub_8219F5A0, "sub_8219F5A0", {})
 TRACE_HOOK(sub_821A12E8, "sub_821A12E8", {})

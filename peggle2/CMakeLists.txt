@@ -39,7 +39,8 @@ set(PEGGLE2_SOURCES
 
 # RePiGgle2: native stack dump of every thread in hang reports (Linux).
 list(APPEND PEGGLE2_SOURCES src/repiggle2/thread_dump.cpp src/repiggle2/loader_dump.cpp
-                            src/repiggle2/io_trace.cpp src/repiggle2/level_trace.cpp)
+                            src/repiggle2/io_trace.cpp src/repiggle2/level_trace.cpp
+                            src/repiggle2/level_bench.cpp)
 
 # RePiGgle2 Phase 1: log the game's Direct3D calls while still rendering
 # through the SDK GPU path. See src/repiggle2/shadow_hooks.cpp.

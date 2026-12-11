@@ -1,0 +1,35 @@
+// RePiGgle2: per-level benchmark. REPIGGLE2_BENCH=1 turns it on (with a
+// replay that reaches a level, e.g. RP2_REPLAY). Once the replay has loaded a
+// level, the benchmark stops the replay and, for each level entry the game
+// knows, restarts the level from the pause menu with that entry swapped in,
+// waits for it to load, then plays for REPIGGLE2_BENCH_SECONDS (default 15)
+// with infinite balls, firing every few seconds. Log lines start
+// "[RP2-BENCH]"; the renderer's own stats lines fall between them.
+//
+//   REPIGGLE2_BENCH_START   first level index (default 0)
+//   REPIGGLE2_BENCH_COUNT   levels to run (default all)
+//   REPIGGLE2_BENCH_FILTER  only level files containing this text
+#pragma once
+
+#include <cstdint>
+
+struct PPCContext;
+
+namespace repiggle2::bench {
+
+bool Enabled();
+// Input thread, player 0, once per poll. now_ms: steady clock.
+void Tick(uint64_t now_ms);
+// Buttons to add this poll (XInput masks).
+uint16_t PadButtons();
+// The replay should stop: the benchmark drives input from here on.
+bool WantsReplayStopped();
+// All levels done (or the run failed): exit with this code.
+bool Finished(int* exit_code);
+
+// From the hook on the game's level loader (sub_821CA298, this = GameRules):
+// may swap the level entry at this+988 before the load.
+void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
+void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result);
+
+}  // namespace repiggle2::bench

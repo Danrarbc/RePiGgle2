@@ -76,6 +76,7 @@
 #include "repiggle2/thread_dump.h"
 #include "repiggle2/loader_dump.h"
 #include "repiggle2/io_trace.h"
+#include "repiggle2/level_bench.h"
 #if REPIGGLE2_NATIVE
 #include "repiggle2/native/native_renderer.h"
 #endif
@@ -6635,6 +6636,18 @@ extern "C" REX_FUNC(sub_8260D410) {
     if (peggle2::cheats::IsAutomatedTestArmed() && ctx.r3.u32 == 0) {
       peggle2::cheats::TickAutomatedTestSuite(uint64_t(now_ms));
     }
+    if (ctx.r3.u32 == 0 && repiggle2::bench::Enabled()) {
+      repiggle2::bench::Tick(uint64_t(now_ms));
+      static bool s_bench_stopped_replay = false;
+      if (!s_bench_stopped_replay && repiggle2::bench::WantsReplayStopped()) {
+        s_bench_stopped_replay = true;
+        StopInputReplay();
+      }
+      int bench_exit = 0;
+      if (repiggle2::bench::Finished(&bench_exit)) {
+        TriggerTestReplayExit("benchmark finished", bench_exit);
+      }
+    }
 
     InputSample replay_sample{};
     if (TryStepInputReplay(replay_sample, uint64_t(now_ms))) {
@@ -6644,6 +6657,7 @@ extern "C" REX_FUNC(sub_8260D410) {
         if (peggle2::cheats::ConsumeTestSuitePadOverride(&test_btn)) {
           combined_buttons |= test_btn;
         }
+        combined_buttons |= repiggle2::bench::PadButtons();
       }
       combined_lt = replay_sample.lt;
       combined_rt = replay_sample.rt;
@@ -7343,6 +7357,7 @@ extern "C" REX_FUNC(sub_8260D410) {
         if (peggle2::cheats::ConsumeTestSuitePadOverride(&test_btn)) {
           combined_buttons |= test_btn;
         }
+        combined_buttons |= repiggle2::bench::PadButtons();
       }
       g_input_debug_game_active.store(is_game_active, std::memory_order_relaxed);
       g_input_debug_ctrl_active.store(s_controller_active, std::memory_order_relaxed);
