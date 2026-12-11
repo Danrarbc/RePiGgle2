@@ -33,8 +33,17 @@ bool Finished(int* exit_code);
 // may swap the level entry at this+988 before the load.
 void OnLevelLoadBegin(uint32_t game_rules, uint8_t* base);
 void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result);
-// From the hook on the gameplay screen's update (sub_822996E0, this =
-// screen), before it runs: may post a restart request with the next level.
-void OnGameScreenUpdate(uint32_t screen, uint8_t* base);
+// Where a gameplay screen class keeps its restart request: the pending byte,
+// the request flags object (byte +17: restart) and, if it restarts from an
+// entry of its own, that entry (0: it reloads GameRules+988).
+struct ScreenLayout {
+  const char* name;
+  uint32_t pending;
+  uint32_t flags;
+  uint32_t entry;
+};
+// From the hooks on the gameplay screens' updates (this = screen), before
+// they run: may post a restart request with the next level.
+void OnGameScreenUpdate(uint32_t screen, uint8_t* base, const ScreenLayout& layout);
 
 }  // namespace repiggle2::bench

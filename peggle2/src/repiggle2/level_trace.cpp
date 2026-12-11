@@ -24,6 +24,7 @@ DECLARE_REX_FUNC(sub_82249828);  // caller of sub_8224A550
 DECLARE_REX_FUNC(sub_821AC918);  // LevelMgr::Load (level list JSON)
 DECLARE_REX_FUNC(sub_821C61F8);  // "Beat level %d": next-level search
 DECLARE_REX_FUNC(sub_822996E0);  // gameplay screen update (handles restart/quit requests)
+DECLARE_REX_FUNC(sub_8228F120);  // the other gameplay screen class's update
 
 namespace {
 
@@ -115,10 +116,22 @@ TRACE_HOOK(sub_821AFF98, "LoadLevelFile(sub_821AFF98)", {
 })
 // GameRules::LoadLevel (this = GameRules; loads the entry at +988). The
 // benchmark may swap the entry in first.
+// Request byte S+504, flags object S+1028; restarts with sub_82298CF8(S),
+// which loads the entry at S+476.
 extern "C" REX_FUNC(sub_822996E0) {
   REX_FUNC_PROLOGUE();
-  repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base);
+  static const repiggle2::bench::ScreenLayout kLayout{"822996E0", 504, 1028, 476};
+  repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base, kLayout);
   __imp__sub_822996E0(ctx, base);
+}
+
+// Request byte S+60, flags object S+56; restarts by reloading GameRules+988
+// (through sub_8219F5A0).
+extern "C" REX_FUNC(sub_8228F120) {
+  REX_FUNC_PROLOGUE();
+  static const repiggle2::bench::ScreenLayout kLayout{"8228F120", 60, 56, 0};
+  repiggle2::bench::OnGameScreenUpdate(ctx.r3.u32, base, kLayout);
+  __imp__sub_8228F120(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_821CA298) {

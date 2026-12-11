@@ -37,10 +37,7 @@ namespace {
 constexpr uint16_t kBtnA = 0x1000;
 constexpr uint32_t kLevelOffset = 988;  // GameRules: level entry
 constexpr uint32_t kNameOffset = 40;    // level entry: file name (std::string)
-constexpr uint32_t kScreenEntry = 476;   // gameplay screen: level entry to (re)start
-constexpr uint32_t kScreenPending = 504; // gameplay screen: a request is pending (byte)
-constexpr uint32_t kScreenFlags = 1028;  // gameplay screen: request flags object
-constexpr uint32_t kFlagRestart = 17;    // request flags: restart (16 is quit)
+constexpr uint32_t kFlagRestart = 17;    // request flags object: restart (16 is quit)
 
 enum class Stage {
   kWaitFirstLoad,  // the replay is still driving
@@ -258,27 +255,29 @@ void OnLevelLoadEnd(uint32_t game_rules, uint8_t* base, uint32_t result) {
   g_load_seen.store(true);
 }
 
-void OnGameScreenUpdate(uint32_t screen, uint8_t* base) {
+void OnGameScreenUpdate(uint32_t screen, uint8_t* base, const ScreenLayout& layout) {
   if (!Enabled()) return;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (g_stage != Stage::kRequest || g_next >= g_end) return;
-  const uint32_t flags = Load32(base, screen + kScreenFlags);
+  const uint32_t flags = Load32(base, screen + layout.flags);
   if (flags < 0x40000000u || flags >= 0x50000000u) {
     std::fprintf(stderr, "[RP2-BENCH] gameplay screen %08X: no request object (%08X)\n", screen, flags);
     return;
   }
-  if (base[screen + kScreenPending]) return;  // the game has a request of its own pending
+  if (base[screen + layout.pending]) return;  // the game has a request of its own pending
   const Level& l = g_levels[g_next];
   g_current = int(g_next);
   ++g_next;
-  Store32(base, screen + kScreenEntry, l.entry);
+  // Screens that restart from an entry of their own get it here; the rest
+  // reload GameRules+988, which the loader hook swaps.
+  if (layout.entry) Store32(base, screen + layout.entry, l.entry);
   base[flags + kFlagRestart] = 1;
-  base[screen + kScreenPending] = 1;
+  base[screen + layout.pending] = 1;
   g_load_seen.store(false);
   g_restart_ms = NowMs();
   Enter(Stage::kAwaitReload, g_restart_ms);
-  std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: restart requested (screen %08X)\n", g_current,
-               g_levels.size(), l.file.c_str(), screen);
+  std::fprintf(stderr, "[RP2-BENCH] level %d/%zu %s: restart requested (%s screen %08X)\n", g_current,
+               g_levels.size(), l.file.c_str(), layout.name, screen);
   std::fflush(stderr);
 }
 
